@@ -2,9 +2,9 @@
 
 Maintains ONE frozen-base, fixed-rank-r LoRA adapter across sequential tasks with:
   1. Gauge-invariant canonical QR-SVD coordinates (zero dense matrix materialization).
-  2. Fused base-model (W_0) format-decoupled causal circuit probe + dual synergy gate.
+  2. Fused base-model (W_0) format-decoupled causal circuit probe + scale-invariant per-layer gate.
   3. Rank-preserving right-null-space superposition backed by an O(1) equal-task-weight BF16 sketch.
-  4. Bayesian precision-scaled anti-recency (sqrt(N_iso) drift + 1/sqrt(N_iso) lora_B LR + analytic trust region).
+  4. Zero-constant Harmonic Bayesian anti-recency (continuous dual masses N_prot, N_syn; provable 1/T lower bound).
 
 Deployment overhead: strictly 0% inference routing latency, 0% replay data, 1 standard rank-r LoRA.
 """
@@ -31,24 +31,36 @@ from .spectral_math import CanonicalSVD, canonical_svd_from_factors, factorize_l
 
 
 def compute_protected_trust_step(
-    alpha: float,
     loss_base: float,
     loss_hist: float,
     bures_conflict: float,
-    task_count: int = 1,
+    protected_mass: float = 1.0,
     eps: float = 1e-6,
 ) -> float:
-    """Zero-heuristic analytic trust-region damping for protected output basis B[:, prot]:
+    """Zero-constant Exact Harmonic Bayesian trust region for protected output basis B[:, prot]:
 
         kappa_t = max(0, (L_t(W_hist) - L_t(W_0)) / (|L_t(W_0)| + eps))
-        beta_{l,t} = alpha / (sqrt(max(1, N_iso)) * (1 + kappa_t + d_Bures(l)))
+        beta_prot(l, t) = 1 / (N_prot * (1 + kappa_t + d_Bures(l)))
 
-    Eliminates exponential recency decay across sequential tasks 1..T, strictly bounded in (0, alpha].
+    Guarantees a non-exponential >= 1/T retained weight lower bound across tasks 1..T.
     """
     kappa = max(0.0, (float(loss_hist) - float(loss_base)) / (abs(float(loss_base)) + eps))
     d_bures = max(0.0, min(1.0, float(bures_conflict)))
-    n_eff = math.sqrt(float(max(1, int(task_count))))
-    return float(alpha) / (n_eff * (1.0 + kappa + d_bures))
+    n_prot = max(1.0, float(protected_mass))
+    return max(0.0, min(1.0, 1.0 / (n_prot * (1.0 + kappa + d_bures))))
+
+
+def compute_synergistic_trust_step(
+    bures_conflict: float,
+    synergistic_mass: float = 1.0,
+) -> float:
+    """Zero-constant Symmetric Bayesian trust region for verified synergistic circuit modes:
+
+        beta_syn(l, t) = 1 / (sqrt(N_syn) * (1 + d_Bures(l)))
+    """
+    d_bures = max(0.0, min(1.0, float(bures_conflict)))
+    n_syn = max(1.0, float(synergistic_mass))
+    return max(0.0, min(1.0, 1.0 / (math.sqrt(n_syn) * (1.0 + d_bures))))
 
 
 @dataclass
@@ -63,10 +75,8 @@ class CRISPLoRAConfig:
     probe_examples: int = 12
     overlap_threshold: float = 0.5
     synergy_cos_threshold: float = 0.05
-    conflict_gate_threshold: float = 0.65
-    causal_gain_threshold: float = 0.05
-    mean_cos_gate_threshold: float = 0.02
-    synergy_reinforce_alpha: float = 0.65
+    rel_causal_gain_threshold: float = 0.02
+    layer_cos_gate_threshold: float = 0.02
     basis_dims_per_task: int = 32
     sketch_max_cols: int = 256
     q_hist_max_frac: float = 0.78
@@ -108,7 +118,9 @@ class CRISPLoRAPacker:
             k: torch.empty((0,), dtype=torch.float32) for k in self.packed_state
         }
         self._q_tasks_recorded: int = 0
-        self._isolated_tasks_count: int = 1
+        # Continuous dual posterior masses (protected vs synergistic)
+        self._n_prot_mass: float = 1.0
+        self._n_syn_mass: float = 1.0
 
     def sketch_memory_mb(self) -> float:
         """Exact training-time memory footprint (MB) of the O(1) input-subspace sketch."""
@@ -132,9 +144,8 @@ class CRISPLoRAPacker:
         anchor_state: AdapterState,
         svds: Dict[str, CanonicalSVD],
         profiles: Dict[str, LayerCircuitProfile],
-        drift_scale: float = 1.0,
     ):
-        drift_lam = float(self.cfg.drift_lambda) * float(drift_scale)
+        drift_lam = float(self.cfg.drift_lambda)
         if drift_lam <= 0.0:
             return None
 
@@ -268,7 +279,7 @@ class CRISPLoRAPacker:
                 sketch_memory_mb=self.sketch_memory_mb(),
             )
 
-        # ---- Task t >= 2: Fused W_0 Causal Circuit Probe + Dual Gate ----
+        # ---- Task t >= 2: Fused W_0 Causal Circuit Probe + Scale-Invariant Per-Layer Gate ----
         svds = self.engine.get_canonical_svds(self.packed_state)
         t0_probe = time.perf_counter()
         self.engine.set_adapter_state(self.packed_state)
@@ -280,12 +291,18 @@ class CRISPLoRAPacker:
             max_examples=self.cfg.probe_examples,
             overlap_threshold=self.cfg.overlap_threshold,
             synergy_cos_threshold=self.cfg.synergy_cos_threshold,
-            conflict_gate_threshold=self.cfg.conflict_gate_threshold,
+            conflict_gate_threshold=1.01,
         )
-        causal_loss_gain = loss_base - loss_hist
-        mean_cos = sum(float(p.cos_alignment.mean().item()) for p in profiles.values()) / max(len(profiles), 1)
-        if causal_loss_gain <= self.cfg.causal_gain_threshold or mean_cos <= self.cfg.mean_cos_gate_threshold:
-            for lname, prof in list(profiles.items()):
+        rel_causal_gain = (float(loss_base) - float(loss_hist)) / (abs(float(loss_base)) + 1e-6)
+        global_mean_cos = sum(float(p.cos_alignment.mean().item()) for p in profiles.values()) / max(len(profiles), 1)
+        gate_open = (
+            rel_causal_gain > self.cfg.rel_causal_gain_threshold
+            and global_mean_cos > self.cfg.layer_cos_gate_threshold
+        )
+
+        for lname, prof in list(profiles.items()):
+            layer_cos = float(prof.cos_alignment.mean().item())
+            if not (gate_open and layer_cos > self.cfg.layer_cos_gate_threshold):
                 active = ~prof.spare_mask
                 profiles[lname] = LayerCircuitProfile(
                     layer_name=prof.layer_name,
@@ -300,18 +317,18 @@ class CRISPLoRAPacker:
                 )
         probe_sec = time.perf_counter() - t0_probe
 
-        # ---- Restore historical anchor + Bayesian precision scaling ----
+        # ---- Restore historical anchor + continuous dual Bayesian masses ----
         self.engine.set_adapter_state(self.packed_state)
         anchor_state = {k: (b.clone(), a.clone()) for k, (b, a) in self.packed_state.items()}
-        any_synergy = any(bool(p.synergistic_mask.any().item()) for p in profiles.values())
-        if not any_synergy:
-            self._isolated_tasks_count += 1
-        n_iso = self._isolated_tasks_count
-        sqrt_n = math.sqrt(float(max(1, n_iso)))
+        tot_prot = sum(int(p.protected_mask.sum().item()) for p in profiles.values())
+        tot_act = sum(int((~p.spare_mask).sum().item()) for p in profiles.values())
+        rho_prot = float(tot_prot) / float(max(tot_act, 1))
+        self._n_prot_mass += rho_prot
+        self._n_syn_mass += (1.0 - rho_prot)
+        n_prot = max(1.0, self._n_prot_mass)
+        n_syn = max(1.0, self._n_syn_mass)
 
-        regularizer = self._build_relative_drift_reg(
-            anchor_state, svds, profiles, drift_scale=sqrt_n if not any_synergy else 1.0
-        )
+        regularizer = self._build_relative_drift_reg(anchor_state, svds, profiles)
 
         # ---- Build FP32 GPU right-null-space projector Q_prot (carving out V_syn) ----
         dev_eng = getattr(self.engine, "device", torch.device("cpu"))
@@ -351,7 +368,7 @@ class CRISPLoRAPacker:
                 da_orth = da - (da @ qp) @ qp.transpose(0, 1)
                 a_cur.copy_((a0 + da_orth).to(dtype=a_cur.dtype))
 
-        lr_b_scale = (1.0 / sqrt_n) if not any_synergy else 1.0
+        lr_b_scale = (1.0 - rho_prot) + rho_prot * (1.0 / math.sqrt(n_prot))
 
         try:
             stats = self.engine.train_on_examples(
@@ -370,35 +387,35 @@ class CRISPLoRAPacker:
         stats.extra_probe_seconds = probe_sec
         trained_state = self.engine.get_adapter_state()
 
-        # ---- Decoupled circuit consolidation & canonical QR-SVD re-balancing ----
+        # ---- Zero-constant Harmonic Bayesian consolidation & canonical QR-SVD re-balancing ----
         delta_eranks = []
         new_packed = {}
-        syn_alpha = float(self.cfg.synergy_reinforce_alpha)
         for name, (tb, ta) in trained_state.items():
             pb, pa = anchor_state[name]
             prof = profiles[name]
             tb_eff, ta_eff = tb.clone(), ta.clone()
 
-            if bool(prof.synergistic_mask.any().item()) and 0.0 < syn_alpha < 1.0:
+            if bool(prof.synergistic_mask.any().item()):
                 sm = prof.synergistic_mask
+                beta_syn = compute_synergistic_trust_step(prof.bures_conflict, synergistic_mass=n_syn)
                 v_syn = svds[name].V[:, sm].to(dtype=torch.float32, device=ta.device)
                 da_f = ta.float() - pa.float()
                 da_syn_proj = (da_f @ v_syn) @ v_syn.transpose(0, 1)
                 da_priv = da_f - da_syn_proj
-                ta_eff = (pa.float() + da_priv + syn_alpha * da_syn_proj).to(dtype=ta.dtype)
-                tb_f = tb.float()
+                ta_eff = (pa.float() + da_priv + beta_syn * da_syn_proj).to(dtype=ta.dtype)
+                tb_f = tb_eff.float()
                 pb_f = pb.float()
-                tb_f[:, sm] = (1.0 - syn_alpha) * pb_f[:, sm] + syn_alpha * tb_f[:, sm]
+                tb_f[:, sm] = (1.0 - beta_syn) * pb_f[:, sm] + beta_syn * tb_f[:, sm]
                 tb_eff = tb_f.to(dtype=tb.dtype)
 
             if bool(prof.protected_mask.any().item()):
                 pm = prof.protected_mask
                 tb_f = tb_eff.float()
                 pb_f = pb.float()
-                prot_blend = compute_protected_trust_step(
-                    syn_alpha, loss_base, loss_hist, prof.bures_conflict, task_count=n_iso
+                beta_prot = compute_protected_trust_step(
+                    loss_base, loss_hist, prof.bures_conflict, protected_mass=n_prot
                 )
-                tb_f[:, pm] = (1.0 - prot_blend) * pb_f[:, pm] + prot_blend * tb_f[:, pm]
+                tb_f[:, pm] = (1.0 - beta_prot) * pb_f[:, pm] + beta_prot * tb_f[:, pm]
                 tb_eff = tb_f.to(dtype=tb.dtype)
 
             db, da = factorize_low_rank_sum([(scaling * tb_eff, ta_eff), (-scaling * pb, pa)], rank=rank, scaling=1.0)
@@ -423,7 +440,10 @@ class CRISPLoRAPacker:
         q_ratios = [q.shape[1] / float(max(q.shape[0], 1)) for q in self._q_hist.values()]
         ps = self._summarize_profiles(profiles)
         ps["mean_q_hist_fill"] = round(sum(q_ratios) / max(len(q_ratios), 1), 4)
-        ps["causal_loss_gain"] = round(float(causal_loss_gain), 4)
+        ps["rel_causal_gain"] = round(float(rel_causal_gain), 4)
+        ps["rho_prot"] = round(float(rho_prot), 4)
+        ps["n_prot_mass"] = round(float(n_prot), 3)
+        ps["n_syn_mass"] = round(float(n_syn), 3)
         return StepOutcome(
             task_id=task.task_id,
             task_index=task_index,

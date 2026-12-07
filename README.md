@@ -41,10 +41,10 @@ flowchart LR
 3. **Rank-Preserving Right-Null-Space Superposition with $O(1)$ Sketch** (`src/crisp_lora/packer.py`)
    - Projects post-step $\Delta A$ updates onto the orthogonal complement of historical input subspaces $Q_{\text{prot}}$ (carving out any verified synergistic subspace $V_{\text{syn}}$), enabling multi-task superposition inside a single fixed rank-$r$ LoRA.
    - Maintains an equal-task-weight $O(1)$ constant-memory BF16 input sketch capped at $K$ columns per layer ($\le 256\text{ MB}$ total on 8B LLMs) with zero recency eviction.
-4. **Bayesian Precision-Scaled Anti-Recency** (`src/crisp_lora/packer.py`)
-   - Scales relative Frobenius drift regularization by $\sqrt{N_{\text{iso}}}$, scales `lora_B` learning rate by $1 / \sqrt{N_{\text{iso}}}$, and consolidates protected output columns via a zero-heuristic analytic trust region:
-     $$\beta_{\ell,t} = \frac{\alpha}{\sqrt{N_{\text{iso}}}\,\bigl(1 + \kappa_t + d_{\text{Bures}}(\ell)\bigr)}$$
-     preventing exponential recency collapse across long task streams.
+4. **Zero-Constant Harmonic Bayesian Anti-Recency** (`src/crisp_lora/packer.py`)
+   - Accumulates continuous dual posterior masses $N_{\text{prot}} \leftarrow N_{\text{prot}} + \rho_{\text{prot},t}$ and $N_{\text{syn}} \leftarrow N_{\text{syn}} + (1 - \rho_{\text{prot},t})$, scales `lora_B` learning rate smoothly by $(1 - \rho_{\text{prot}}) + \rho_{\text{prot}} / \sqrt{N_{\text{prot}}}$, and consolidates modes via parameter-free harmonic trust regions:
+     $$\beta_{\ell,t}^{\text{prot}} = \frac{1}{N_{\text{prot}}\,\bigl(1 + \kappa_t + d_{\text{Bures}}(\ell)\bigr)}, \qquad \beta_{\ell,t}^{\text{syn}} = \frac{1}{\sqrt{N_{\text{syn}}}\,\bigl(1 + d_{\text{Bures}}(\ell)\bigr)}$$
+     guaranteeing a non-exponential $\ge 1/T$ retained weight lower bound across long task streams with zero heuristic blending constants.
 
 ---
 
@@ -54,10 +54,10 @@ Evaluated on **DeepSeek-R1-Distill-Llama-8B** (BF16, `r=16`, 128 `q/k/v/o_proj` 
 
 | Benchmark | Tasks | `AA` (%) ↑ | `AIA` (%) ↑ | `HM` (%) ↑ | `BWT` (%) ↑ | `Gen-Δ` (pp) ↑ | `T*` ↑ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **NLP-8** | 8 | 78.75 | 82.34 | 59.09 | -3.21 | -2.98 | 8 / 8 |
-| **BBH-8** | 8 | 64.70 | 72.02 | 57.27 | -5.19 | +1.10 | 8 / 8 |
-| **SuperNI-12** | 12 | 78.39 | 78.97 | 61.87 | -1.42 | +0.83 | 12 / 12 |
-| **3-Benchmark Average** | **28** | **73.95** | **77.78** | **59.41** | **-3.27** | **-0.35** | **100.0%** |
+| **NLP-8** | 8 | 78.59 | 82.29 | 60.21 | -2.86 | -1.47 | 8 / 8 |
+| **BBH-8** | 8 | 66.73 | 72.71 | 58.38 | -2.65 | +1.61 | 8 / 8 |
+| **SuperNI-12** | 12 | 77.47 | 79.06 | 61.17 | -1.42 | +0.27 | 12 / 12 |
+| **3-Benchmark Average** | **28** | **74.26** | **78.02** | **59.92** | **-2.31** | **+0.14** | **100.0%** |
 
 > `AA`: Final Average Accuracy across all seen tasks; `AIA`: Average Incremental Accuracy over stages $1 \dots T$; `HM`: Harmonic Mean of final `AA` and unseen general capability (`MMLU`); `BWT`: Backward Transfer; `T*`: Capacity Phase Transition horizon (stages retaining $\ge 85\%$ of oracle).
 

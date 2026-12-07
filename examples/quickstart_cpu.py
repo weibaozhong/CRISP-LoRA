@@ -102,11 +102,11 @@ def main() -> None:
         ps = st["probe_summary"]
         syn = ps.get("total_synergistic_modes", 0)
         prot = ps.get("total_protected_modes", 0)
-        gain = ps.get("causal_loss_gain", 0.0)
+        gain = ps.get("rel_causal_gain", 0.0)
         print(
             f"  Task {st['task_index']} ({st['task_id']:<14}) | "
             f"erank={st['packed_erank']:.2f} | syn={syn:2d}, prot={prot:2d} | "
-            f"causal_gain={gain:+.3f} | sketch={st['sketch_memory_mb']:.3f} MB"
+            f"rel_gain={gain:+.3f} | sketch={st['sketch_memory_mb']:.3f} MB"
         )
 
     print("\nSummary Metrics:")

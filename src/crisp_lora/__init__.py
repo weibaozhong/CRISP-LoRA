@@ -5,7 +5,13 @@ from .engine_base import AdapterState, BaseSingleLoRAEngine, EvalStats, TaskExam
 from .engine_cpu import CpuSingleLoRAEngine
 from .engine_hf import HfSingleLoRAEngine
 from .metrics import compute_cl_metrics, load_json_task_stream, run_crisp_lora_stream
-from .packer import CRISPLoRAConfig, CRISPLoRAPacker, StepOutcome, compute_protected_trust_step
+from .packer import (
+    CRISPLoRAConfig,
+    CRISPLoRAPacker,
+    StepOutcome,
+    compute_protected_trust_step,
+    compute_synergistic_trust_step,
+)
 from .spectral_math import CanonicalSVD, bures_conflict_score, canonical_svd_from_factors, effective_rank_erank
 
 __all__ = [
@@ -28,6 +34,7 @@ __all__ = [
     "classify_modes",
     "compute_cl_metrics",
     "compute_protected_trust_step",
+    "compute_synergistic_trust_step",
     "effective_rank_erank",
     "load_json_task_stream",
     "run_crisp_lora_stream",

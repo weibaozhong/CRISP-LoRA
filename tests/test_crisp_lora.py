@@ -17,6 +17,7 @@ from crisp_lora import (
     canonical_svd_from_factors,
     compute_cl_metrics,
     compute_protected_trust_step,
+    compute_synergistic_trust_step,
     effective_rank_erank,
     load_json_task_stream,
     run_crisp_lora_stream,
@@ -74,16 +75,27 @@ def test_bures_conflict_score_properties() -> None:
 
 
 def test_protected_trust_step_anti_recency() -> None:
-    alpha = 0.65
-    b1 = compute_protected_trust_step(alpha, loss_base=1.0, loss_hist=1.0, bures_conflict=0.0, task_count=1)
-    b4 = compute_protected_trust_step(alpha, loss_base=1.0, loss_hist=1.0, bures_conflict=0.0, task_count=4)
-    b_conf = compute_protected_trust_step(alpha, loss_base=1.0, loss_hist=1.0, bures_conflict=0.8, task_count=1)
-    b_bad = compute_protected_trust_step(alpha, loss_base=1.0, loss_hist=2.0, bures_conflict=0.0, task_count=1)
+    b1 = compute_protected_trust_step(loss_base=1.0, loss_hist=1.0, bures_conflict=0.0, protected_mass=1.0)
+    b4 = compute_protected_trust_step(loss_base=1.0, loss_hist=1.0, bures_conflict=0.0, protected_mass=4.0)
+    b_conf = compute_protected_trust_step(loss_base=1.0, loss_hist=1.0, bures_conflict=0.8, protected_mass=1.0)
+    b_bad = compute_protected_trust_step(loss_base=1.0, loss_hist=2.0, bures_conflict=0.0, protected_mass=1.0)
 
-    assert abs(b1 - alpha) < 1e-6
-    assert abs(b4 - alpha / 2.0) < 1e-6
+    assert abs(b1 - 1.0) < 1e-6
+    assert abs(b4 - 0.25) < 1e-6
     assert 0.0 < b_conf < b1
     assert 0.0 < b_bad < b1
+
+    # Verify exact telescoping harmonic lower bound >= 1/T
+    retained = 1.0
+    for t in range(2, 9):
+        bt = compute_protected_trust_step(loss_base=1.0, loss_hist=1.2, bures_conflict=0.2, protected_mass=float(t))
+        retained *= (1.0 - bt)
+    assert retained >= (1.0 / 8.0)
+
+    s1 = compute_synergistic_trust_step(bures_conflict=0.0, synergistic_mass=1.0)
+    s4 = compute_synergistic_trust_step(bures_conflict=0.0, synergistic_mass=4.0)
+    assert abs(s1 - 1.0) < 1e-6
+    assert abs(s4 - 0.5) < 1e-6
 
 
 def test_factorize_low_rank_sum_matches_dense_svd() -> None:
