@@ -1,0 +1,437 @@
+"""CRISP-LoRA: Circuit-Reuse and Isolated Superposition Packing for Single-LoRA Continual Learning.
+
+Maintains ONE frozen-base, fixed-rank-r LoRA adapter across sequential tasks with:
+  1. Gauge-invariant canonical QR-SVD coordinates (zero dense matrix materialization).
+  2. Fused base-model (W_0) format-decoupled causal circuit probe + dual synergy gate.
+  3. Rank-preserving right-null-space superposition backed by an O(1) equal-task-weight BF16 sketch.
+  4. Bayesian precision-scaled anti-recency (sqrt(N_iso) drift + 1/sqrt(N_iso) lora_B LR + analytic trust region).
+
+Deployment overhead: strictly 0% inference routing latency, 0% replay data, 1 standard rank-r LoRA.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import pathlib
+import time
+from typing import Dict, Optional, Tuple
+
+import torch
+
+from .circuit_probe import LayerCircuitProfile
+from .engine_base import (
+    AdapterState,
+    BaseSingleLoRAEngine,
+    TaskSpec,
+    TrainStats,
+    compute_adapter_rank_diagnostics,
+)
+from .spectral_math import CanonicalSVD, canonical_svd_from_factors, factorize_low_rank_sum
+
+
+def compute_protected_trust_step(
+    alpha: float,
+    loss_base: float,
+    loss_hist: float,
+    bures_conflict: float,
+    task_count: int = 1,
+    eps: float = 1e-6,
+) -> float:
+    """Zero-heuristic analytic trust-region damping for protected output basis B[:, prot]:
+
+        kappa_t = max(0, (L_t(W_hist) - L_t(W_0)) / (|L_t(W_0)| + eps))
+        beta_{l,t} = alpha / (sqrt(max(1, N_iso)) * (1 + kappa_t + d_Bures(l)))
+
+    Eliminates exponential recency decay across sequential tasks 1..T, strictly bounded in (0, alpha].
+    """
+    kappa = max(0.0, (float(loss_hist) - float(loss_base)) / (abs(float(loss_base)) + eps))
+    d_bures = max(0.0, min(1.0, float(bures_conflict)))
+    n_eff = math.sqrt(float(max(1, int(task_count))))
+    return float(alpha) / (n_eff * (1.0 + kappa + d_bures))
+
+
+@dataclass
+class CRISPLoRAConfig:
+    """Default CRISP-LoRA hyperparameters (transferred identically across all benchmarks)."""
+
+    lr: float = 2e-4
+    epochs: int = 2
+    batch_size: int = 8
+    max_steps_per_task: Optional[int] = 60
+    drift_lambda: float = 1.5
+    probe_examples: int = 12
+    overlap_threshold: float = 0.5
+    synergy_cos_threshold: float = 0.05
+    conflict_gate_threshold: float = 0.65
+    causal_gain_threshold: float = 0.05
+    mean_cos_gate_threshold: float = 0.02
+    synergy_reinforce_alpha: float = 0.65
+    basis_dims_per_task: int = 32
+    sketch_max_cols: int = 256
+    q_hist_max_frac: float = 0.78
+    seed: int = 42
+
+
+@dataclass
+class StepOutcome:
+    """Per-task diagnostic output after packing task t into the single fixed-rank LoRA."""
+
+    task_id: str
+    task_index: int
+    train_stats: TrainStats
+    single_task_erank: float
+    packed_erank: float
+    cumulative_erank_ratio: float
+    packed_srank: float
+    sketch_memory_mb: float
+    probe_summary: Dict[str, float | int] = field(default_factory=dict)
+
+
+class CRISPLoRAPacker:
+    """Continual single-LoRA packer implementing CRISP-LoRA on any BaseSingleLoRAEngine."""
+
+    def __init__(self, engine: BaseSingleLoRAEngine, cfg: Optional[CRISPLoRAConfig] = None) -> None:
+        self.engine = engine
+        self.cfg = cfg or CRISPLoRAConfig()
+        self.packed_state: AdapterState = engine.zero_adapter_state()
+        self.cumulative_single_erank: float = 0.0
+
+        # Strict O(1) constant-memory Equal-Task-Weight Input Sketch (BF16 for LLM hidden dims)
+        first_d_in = next(iter(self.packed_state.values()))[1].shape[1]
+        self._sketch_dtype = torch.bfloat16 if first_d_in >= 512 else torch.float32
+        self._q_hist: Dict[str, torch.Tensor] = {
+            k: torch.empty((a.shape[1], 0), dtype=self._sketch_dtype)
+            for k, (_, a) in self.packed_state.items()
+        }
+        self._q_hist_svals: Dict[str, torch.Tensor] = {
+            k: torch.empty((0,), dtype=torch.float32) for k in self.packed_state
+        }
+        self._q_tasks_recorded: int = 0
+        self._isolated_tasks_count: int = 1
+
+    def sketch_memory_mb(self) -> float:
+        """Exact training-time memory footprint (MB) of the O(1) input-subspace sketch."""
+        total_bytes = sum(q.numel() * q.element_size() for q in self._q_hist.values())
+        return round(total_bytes / (1024.0 * 1024.0), 2)
+
+    def save_adapter(self, path: str | pathlib.Path) -> None:
+        """Save the single fixed-rank LoRA state dict (B, A) to disk."""
+        p = pathlib.Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(self.packed_state, p)
+
+    def load_adapter(self, path: str | pathlib.Path) -> None:
+        """Load a previously saved single fixed-rank LoRA state dict into the engine."""
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        self.packed_state = state
+        self.engine.set_adapter_state(self.packed_state)
+
+    def _build_relative_drift_reg(
+        self,
+        anchor_state: AdapterState,
+        svds: Dict[str, CanonicalSVD],
+        profiles: Dict[str, LayerCircuitProfile],
+        drift_scale: float = 1.0,
+    ):
+        drift_lam = float(self.cfg.drift_lambda) * float(drift_scale)
+        if drift_lam <= 0.0:
+            return None
+
+        dev = getattr(self.engine, "device", torch.device("cpu"))
+        prot_cache: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for name, prof in profiles.items():
+            if not bool(prof.protected_mask.any().item()):
+                continue
+            svd = svds[name]
+            v_prot = svd.V[:, prof.protected_mask].float()
+            b0, a0 = anchor_state[name]
+            anchor_proj = (b0.float() @ (a0.float() @ v_prot)) * float(self.engine.scaling)
+            prot_cache[name] = (v_prot.to(dev), anchor_proj.to(dev))
+
+        if not prot_cache:
+            return None
+
+        def regularizer(live_factors: Dict[str, Tuple[torch.Tensor, torch.Tensor, float]]) -> torch.Tensor:
+            first_b = next(iter(live_factors.values()))[0]
+            drift_terms = []
+            for name, (v_prot, anchor_proj) in prot_cache.items():
+                if name not in live_factors:
+                    continue
+                b_cur, a_cur, sc = live_factors[name]
+                cur_proj = (b_cur.float() @ (a_cur.float() @ v_prot)) * float(sc)
+                denom = anchor_proj.square().sum().clamp(min=1e-6)
+                drift_terms.append((cur_proj - anchor_proj).square().sum() / denom)
+            if not drift_terms:
+                return torch.zeros((), device=first_b.device, dtype=torch.float32)
+            return drift_lam * torch.stack(drift_terms).mean()
+
+        return regularizer
+
+    def _effective_basis_dims(self) -> int:
+        first_a = next(iter(self.packed_state.values()))[1]
+        d_in = int(first_a.shape[1])
+        return max(4, min(int(self.cfg.basis_dims_per_task), max(4, d_in // 12)))
+
+    def _append_input_basis(self, new_bases: Dict[str, torch.Tensor]) -> None:
+        """Equal-task-weight O(1) constant-memory input subspace sketch (zero recency eviction)."""
+        self._q_tasks_recorded += 1
+        t_seen = float(self._q_tasks_recorded)
+        w_old = math.sqrt((t_seen - 1.0) / t_seen)
+        w_new = math.sqrt(1.0 / t_seen)
+        dev_eng = getattr(self.engine, "device", torch.device("cpu"))
+
+        for name, q_new in new_bases.items():
+            if name not in self._q_hist or q_new.numel() == 0:
+                continue
+            q_old = self._q_hist[name]
+            d_in = q_old.shape[0]
+            max_cols = max(1, min(int(self.cfg.sketch_max_cols), int(round(d_in * float(self.cfg.q_hist_max_frac)))))
+            cand = q_new.to(device=dev_eng, dtype=torch.float32)
+            cand_norm = cand.norm().clamp(min=1e-6)
+            cand_weighted = cand * (w_new / cand_norm)
+
+            if q_old.shape[1] == 0:
+                u_sk, s_sk, _ = torch.linalg.svd(cand_weighted, full_matrices=False)
+                k_keep = min(max_cols, u_sk.shape[1])
+                self._q_hist[name] = u_sk[:, :k_keep].to(device="cpu", dtype=self._sketch_dtype)
+                self._q_hist_svals[name] = s_sk[:k_keep].cpu()
+                continue
+
+            q_old_f = q_old.to(device=dev_eng, dtype=torch.float32)
+            s_old = self._q_hist_svals[name].to(device=dev_eng, dtype=torch.float32)
+            if s_old.numel() != q_old_f.shape[1]:
+                s_old = torch.ones(q_old_f.shape[1], device=dev_eng, dtype=torch.float32) / math.sqrt(q_old_f.shape[1])
+
+            old_block = q_old_f * (w_old * s_old.unsqueeze(0))
+            joined = torch.cat([old_block, cand_weighted], dim=1)
+            q_j, r_j = torch.linalg.qr(joined, mode="reduced")
+            u_r, s_r, _ = torch.linalg.svd(r_j, full_matrices=False)
+            keep = s_r > (1e-3 * s_r[0].clamp(min=1e-12))
+            k_keep = min(max_cols, max(1, int(keep.sum().item())))
+            u_new = q_j @ u_r[:, :k_keep]
+            self._q_hist[name] = u_new.to(device="cpu", dtype=self._sketch_dtype)
+            self._q_hist_svals[name] = s_r[:k_keep].cpu()
+
+    @staticmethod
+    def _summarize_profiles(profiles: Dict[str, LayerCircuitProfile]) -> Dict[str, float | int]:
+        if not profiles:
+            return {}
+        n_syn = sum(int(p.synergistic_mask.sum().item()) for p in profiles.values())
+        n_prot = sum(int(p.protected_mask.sum().item()) for p in profiles.values())
+        n_spare = sum(int(p.spare_mask.sum().item()) for p in profiles.values())
+        mean_conf = sum(p.bures_conflict for p in profiles.values()) / len(profiles)
+        mean_cos = sum(float(p.cos_alignment.mean().item()) for p in profiles.values()) / len(profiles)
+        return {
+            "total_synergistic_modes": n_syn,
+            "total_protected_modes": n_prot,
+            "total_spare_modes": n_spare,
+            "mean_bures_conflict": round(mean_conf, 4),
+            "mean_cos_alignment": round(mean_cos, 4),
+        }
+
+    def learn_task(self, task: TaskSpec, task_index: int) -> StepOutcome:
+        """Learn task `task_index` (1-based) and pack it into the single fixed-rank LoRA."""
+        seed = self.cfg.seed + task_index * 997
+        rank = self.engine.rank
+        scaling = self.engine.scaling
+
+        # ---- Task 1: standard LoRA initialization + canonical QR-SVD balancing ----
+        if task_index == 1:
+            self.engine.set_adapter_state(self.engine.fresh_init_adapter_state(seed))
+            stats = self.engine.train_on_examples(
+                task.train,
+                lr=self.cfg.lr,
+                epochs=self.cfg.epochs,
+                batch_size=self.cfg.batch_size,
+                seed=seed,
+                max_steps=self.cfg.max_steps_per_task,
+            )
+            raw_state = self.engine.get_adapter_state()
+            single_diag = compute_adapter_rank_diagnostics(raw_state, scaling=scaling)
+            self.cumulative_single_erank += single_diag["mean_erank"]
+            new_packed: AdapterState = {}
+            for name, (b, a) in raw_state.items():
+                svd = canonical_svd_from_factors(b, a, scaling=scaling)
+                new_packed[name] = svd.to_balanced_factors(rank=rank, dtype=b.dtype)
+            self.packed_state = new_packed
+            self.engine.set_adapter_state(self.packed_state)
+            p_diag = compute_adapter_rank_diagnostics(self.packed_state, scaling=scaling)
+            return StepOutcome(
+                task_id=task.task_id,
+                task_index=task_index,
+                train_stats=stats,
+                single_task_erank=single_diag["mean_erank"],
+                packed_erank=p_diag["mean_erank"],
+                cumulative_erank_ratio=self.cumulative_single_erank / float(rank),
+                packed_srank=p_diag["mean_srank"],
+                sketch_memory_mb=self.sketch_memory_mb(),
+            )
+
+        # ---- Task t >= 2: Fused W_0 Causal Circuit Probe + Dual Gate ----
+        svds = self.engine.get_canonical_svds(self.packed_state)
+        t0_probe = time.perf_counter()
+        self.engine.set_adapter_state(self.packed_state)
+        loss_hist = self.engine.compute_probe_task_loss(task, max_examples=self.cfg.probe_examples)
+        self.engine.set_adapter_state(self.engine.zero_adapter_state())
+        profiles, loss_base, _ = self.engine.probe_circuits(
+            task,
+            svds,
+            max_examples=self.cfg.probe_examples,
+            overlap_threshold=self.cfg.overlap_threshold,
+            synergy_cos_threshold=self.cfg.synergy_cos_threshold,
+            conflict_gate_threshold=self.cfg.conflict_gate_threshold,
+        )
+        causal_loss_gain = loss_base - loss_hist
+        mean_cos = sum(float(p.cos_alignment.mean().item()) for p in profiles.values()) / max(len(profiles), 1)
+        if causal_loss_gain <= self.cfg.causal_gain_threshold or mean_cos <= self.cfg.mean_cos_gate_threshold:
+            for lname, prof in list(profiles.items()):
+                active = ~prof.spare_mask
+                profiles[lname] = LayerCircuitProfile(
+                    layer_name=prof.layer_name,
+                    singular_values=prof.singular_values,
+                    input_overlap=prof.input_overlap,
+                    grad_alignment=prof.grad_alignment,
+                    cos_alignment=prof.cos_alignment,
+                    bures_conflict=prof.bures_conflict,
+                    synergistic_mask=torch.zeros_like(prof.synergistic_mask),
+                    protected_mask=active.clone(),
+                    spare_mask=prof.spare_mask,
+                )
+        probe_sec = time.perf_counter() - t0_probe
+
+        # ---- Restore historical anchor + Bayesian precision scaling ----
+        self.engine.set_adapter_state(self.packed_state)
+        anchor_state = {k: (b.clone(), a.clone()) for k, (b, a) in self.packed_state.items()}
+        any_synergy = any(bool(p.synergistic_mask.any().item()) for p in profiles.values())
+        if not any_synergy:
+            self._isolated_tasks_count += 1
+        n_iso = self._isolated_tasks_count
+        sqrt_n = math.sqrt(float(max(1, n_iso)))
+
+        regularizer = self._build_relative_drift_reg(
+            anchor_state, svds, profiles, drift_scale=sqrt_n if not any_synergy else 1.0
+        )
+
+        # ---- Build FP32 GPU right-null-space projector Q_prot (carving out V_syn) ----
+        dev_eng = getattr(self.engine, "device", torch.device("cpu"))
+        proj_cache: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for name, prof in profiles.items():
+            svd_h = svds[name]
+            q_parts = []
+            if name in self._q_hist and self._q_hist[name].shape[1] > 0:
+                q_parts.append(self._q_hist[name].to(device=dev_eng, dtype=torch.float32))
+            if bool(prof.protected_mask.any().item()):
+                q_parts.append(svd_h.V[:, prof.protected_mask].to(device=dev_eng, dtype=torch.float32))
+            if not q_parts:
+                continue
+            q_raw = torch.cat(q_parts, dim=1)
+            if bool(prof.synergistic_mask.any().item()):
+                v_syn = svd_h.V[:, prof.synergistic_mask].to(device=dev_eng, dtype=torch.float32)
+                q_raw = q_raw - v_syn @ (v_syn.transpose(0, 1) @ q_raw)
+            valid = q_raw.norm(dim=0) > 1e-2
+            if not bool(valid.any().item()):
+                continue
+            q_prot, _ = torch.linalg.qr(q_raw[:, valid], mode="reduced")
+            max_c = max(
+                1,
+                min(int(self.cfg.sketch_max_cols) + rank, int(round(q_raw.shape[0] * float(self.cfg.q_hist_max_frac)))),
+            )
+            q_prot = q_prot[:, :max_c].contiguous()
+            _, pa0 = anchor_state[name]
+            proj_cache[name] = (q_prot, pa0.to(device=dev_eng, dtype=torch.float32).contiguous())
+
+        @torch.no_grad()
+        def superposition_post_step(live_ba: Dict[str, Tuple[torch.Tensor, torch.Tensor]]) -> None:
+            for name, (qp, a0) in proj_cache.items():
+                if name not in live_ba:
+                    continue
+                _, a_cur = live_ba[name]
+                da = a_cur.detach().float() - a0
+                da_orth = da - (da @ qp) @ qp.transpose(0, 1)
+                a_cur.copy_((a0 + da_orth).to(dtype=a_cur.dtype))
+
+        lr_b_scale = (1.0 / sqrt_n) if not any_synergy else 1.0
+
+        try:
+            stats = self.engine.train_on_examples(
+                task.train,
+                lr=self.cfg.lr,
+                epochs=self.cfg.epochs,
+                batch_size=self.cfg.batch_size,
+                seed=seed,
+                regularizer=regularizer,
+                post_step_hook=superposition_post_step if proj_cache else None,
+                max_steps=self.cfg.max_steps_per_task,
+                lr_b_scale=lr_b_scale,
+            )
+        finally:
+            proj_cache.clear()
+        stats.extra_probe_seconds = probe_sec
+        trained_state = self.engine.get_adapter_state()
+
+        # ---- Decoupled circuit consolidation & canonical QR-SVD re-balancing ----
+        delta_eranks = []
+        new_packed = {}
+        syn_alpha = float(self.cfg.synergy_reinforce_alpha)
+        for name, (tb, ta) in trained_state.items():
+            pb, pa = anchor_state[name]
+            prof = profiles[name]
+            tb_eff, ta_eff = tb.clone(), ta.clone()
+
+            if bool(prof.synergistic_mask.any().item()) and 0.0 < syn_alpha < 1.0:
+                sm = prof.synergistic_mask
+                v_syn = svds[name].V[:, sm].to(dtype=torch.float32, device=ta.device)
+                da_f = ta.float() - pa.float()
+                da_syn_proj = (da_f @ v_syn) @ v_syn.transpose(0, 1)
+                da_priv = da_f - da_syn_proj
+                ta_eff = (pa.float() + da_priv + syn_alpha * da_syn_proj).to(dtype=ta.dtype)
+                tb_f = tb.float()
+                pb_f = pb.float()
+                tb_f[:, sm] = (1.0 - syn_alpha) * pb_f[:, sm] + syn_alpha * tb_f[:, sm]
+                tb_eff = tb_f.to(dtype=tb.dtype)
+
+            if bool(prof.protected_mask.any().item()):
+                pm = prof.protected_mask
+                tb_f = tb_eff.float()
+                pb_f = pb.float()
+                prot_blend = compute_protected_trust_step(
+                    syn_alpha, loss_base, loss_hist, prof.bures_conflict, task_count=n_iso
+                )
+                tb_f[:, pm] = (1.0 - prot_blend) * pb_f[:, pm] + prot_blend * tb_f[:, pm]
+                tb_eff = tb_f.to(dtype=tb.dtype)
+
+            db, da = factorize_low_rank_sum([(scaling * tb_eff, ta_eff), (-scaling * pb, pa)], rank=rank, scaling=1.0)
+            delta_eranks.append(compute_adapter_rank_diagnostics({name: (db, da)}, scaling=1.0)["mean_erank"])
+            svd_new = canonical_svd_from_factors(tb_eff, ta_eff, scaling=scaling)
+            new_packed[name] = svd_new.to_balanced_factors(rank=rank, dtype=tb.dtype)
+
+        single_erank = float(sum(delta_eranks) / max(len(delta_eranks), 1))
+        self.cumulative_single_erank += single_erank
+        self.packed_state = new_packed
+        self.engine.set_adapter_state(self.packed_state)
+
+        # ---- Update O(1) constant-memory input sketch ----
+        t_bases = self.engine.extract_input_basis(
+            task,
+            max_examples=self.cfg.probe_examples,
+            max_dims_per_task=self._effective_basis_dims(),
+        )
+        self._append_input_basis(t_bases)
+
+        p_diag = compute_adapter_rank_diagnostics(self.packed_state, scaling=scaling)
+        q_ratios = [q.shape[1] / float(max(q.shape[0], 1)) for q in self._q_hist.values()]
+        ps = self._summarize_profiles(profiles)
+        ps["mean_q_hist_fill"] = round(sum(q_ratios) / max(len(q_ratios), 1), 4)
+        ps["causal_loss_gain"] = round(float(causal_loss_gain), 4)
+        return StepOutcome(
+            task_id=task.task_id,
+            task_index=task_index,
+            train_stats=stats,
+            single_task_erank=single_erank,
+            packed_erank=p_diag["mean_erank"],
+            cumulative_erank_ratio=self.cumulative_single_erank / float(rank),
+            packed_srank=p_diag["mean_srank"],
+            sketch_memory_mb=self.sketch_memory_mb(),
+            probe_summary=ps,
+        )
