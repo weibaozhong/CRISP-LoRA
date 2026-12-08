@@ -1,7 +1,15 @@
 """CRISP-LoRA: Circuit-Reuse and Isolated Superposition Packing for Single-LoRA Continual Learning."""
 
 from .circuit_probe import LayerCircuitProfile, OnlineCircuitAccumulator, classify_modes
-from .engine_base import AdapterState, BaseSingleLoRAEngine, EvalStats, TaskExample, TaskSpec, TrainStats
+from .engine_base import (
+    AdapterState,
+    BaseSingleLoRAEngine,
+    EvalStats,
+    TaskExample,
+    TaskSpec,
+    TrainStats,
+    select_probe_examples,
+)
 from .engine_cpu import CpuSingleLoRAEngine
 from .engine_hf import HfSingleLoRAEngine
 from .metrics import compute_cl_metrics, load_json_task_stream, run_crisp_lora_stream
@@ -38,5 +46,6 @@ __all__ = [
     "effective_rank_erank",
     "load_json_task_stream",
     "run_crisp_lora_stream",
+    "select_probe_examples",
 ]
 __version__ = "0.1.0"

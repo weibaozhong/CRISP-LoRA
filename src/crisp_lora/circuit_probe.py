@@ -16,11 +16,18 @@ import torch
 from .spectral_math import CanonicalSVD, bures_conflict_score
 
 InputSketchMap = Dict[str, Tuple[torch.Tensor, torch.Tensor]]
+DEFAULT_SPARE_REL_TOL: float = 0.05
 
 
 @dataclass
 class LayerCircuitProfile:
-    """Per-layer attribution of historical canonical singular modes against incoming task t."""
+    """Per-layer attribution of historical canonical singular modes against incoming task t.
+
+    `bures_conflict` measures normalized squared Bures spectral distribution shift
+    (in-manifold input-covariance mismatch) inside the canonical r-dim V subspace in [0, 1].
+    Disjoint/orthogonal incoming activations inside V yield 1.0 to enforce maximal B-basis
+    conservatism during consolidation.
+    """
 
     layer_name: str
     singular_values: torch.Tensor   # (r,)
@@ -56,7 +63,7 @@ def classify_modes(
     *,
     overlap_threshold: float = 0.5,
     synergy_cos_threshold: float = 0.05,
-    spare_rel_tol: float = 0.05,
+    spare_rel_tol: float = DEFAULT_SPARE_REL_TOL,
 ) -> LayerCircuitProfile:
     """Partition canonical modes into synergistic (reuse), protected (isolate), and spare.
 
@@ -159,7 +166,7 @@ class OnlineCircuitAccumulator:
         *,
         overlap_threshold: float = 0.5,
         synergy_cos_threshold: float = 0.05,
-        spare_rel_tol: float = 0.05,
+        spare_rel_tol: float = DEFAULT_SPARE_REL_TOL,
     ) -> Dict[str, LayerCircuitProfile]:
         profiles: Dict[str, LayerCircuitProfile] = {}
         for name, svd in self.svds.items():

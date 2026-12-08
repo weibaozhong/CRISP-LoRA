@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -57,6 +58,61 @@ class EvalStats:
     accuracy: float
     loss: float
     n_examples: int
+
+
+def select_probe_examples(
+    examples: Sequence[TaskExample],
+    max_examples: int,
+) -> List[TaskExample]:
+    """Deterministically select up to `max_examples` with class-stratified coverage.
+
+    Avoids bias when `task.train` is class-sorted by round-robin sampling evenly spaced
+    representatives from each label bucket, and evenly striding across open-ended streams.
+    """
+    n = len(examples)
+    limit = int(max_examples)
+    if limit <= 0 or n == 0:
+        return []
+    if n <= limit:
+        return list(examples)
+
+    buckets: "OrderedDict[str, List[int]]" = OrderedDict()
+    for idx, ex in enumerate(examples):
+        raw_lbl = ex.meta["label"] if "label" in ex.meta else ex.target
+        key = str(raw_lbl).strip().lower()
+        buckets.setdefault(key, []).append(idx)
+
+    # Open-ended or single-class stream: evenly stride across the full dataset
+    if len(buckets) <= 1 or len(buckets) == n:
+        return [examples[int(i * n / limit)] for i in range(limit)]
+
+    # Multi-class stream: order each bucket evenly across its span, then round-robin
+    cursors: List[List[int]] = []
+    for key in sorted(buckets.keys()):
+        idxs = buckets[key]
+        m = len(idxs)
+        if m <= 2:
+            ordered = list(idxs)
+        else:
+            # Spread picks across start/middle/end of the bucket before adjacent neighbors
+            stride_order = sorted(range(m), key=lambda k: (k % max(1, (m + limit - 1) // limit), k))
+            ordered = [idxs[k] for k in stride_order]
+        cursors.append(ordered)
+
+    chosen_indices: List[int] = []
+    pos = 0
+    while len(chosen_indices) < limit:
+        added = False
+        for bucket_idxs in cursors:
+            if pos < len(bucket_idxs):
+                chosen_indices.append(bucket_idxs[pos])
+                added = True
+                if len(chosen_indices) >= limit:
+                    break
+        if not added:
+            break
+        pos += 1
+    return [examples[i] for i in chosen_indices]
 
 
 def compute_adapter_rank_diagnostics(

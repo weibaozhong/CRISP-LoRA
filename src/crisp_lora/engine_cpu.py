@@ -22,6 +22,7 @@ from .engine_base import (
     TaskExample,
     TaskSpec,
     TrainStats,
+    select_probe_examples,
 )
 from .spectral_math import CanonicalSVD, canonical_svd_from_factors
 
@@ -155,7 +156,7 @@ class CpuSingleLoRAEngine(BaseSingleLoRAEngine):
     ) -> Tuple[Dict[str, LayerCircuitProfile], float, float]:
         t0 = time.perf_counter()
         acc = OnlineCircuitAccumulator(svds, hist_input_sketches=hist_input_sketches)
-        subset = task.train[:max_examples]
+        subset = select_probe_examples(task.train, max_examples)
         xs, ys = self._batch_tensors(subset)
 
         cached_in: Dict[str, torch.Tensor] = {}
@@ -273,7 +274,7 @@ class CpuSingleLoRAEngine(BaseSingleLoRAEngine):
         energy_threshold: float = 0.90,
         max_dims_per_task: int = 8,
     ) -> Dict[str, torch.Tensor]:
-        subset = task.train[:max_examples]
+        subset = select_probe_examples(task.train, max_examples)
         xs, _ = self._batch_tensors(subset)
         captured: Dict[str, torch.Tensor] = {}
         hooks = []
@@ -306,6 +307,6 @@ class CpuSingleLoRAEngine(BaseSingleLoRAEngine):
 
     @torch.no_grad()
     def compute_probe_task_loss(self, task: TaskSpec, *, max_examples: int = 12) -> float:
-        subset = task.train[:max_examples]
+        subset = select_probe_examples(task.train, max_examples)
         xs, ys = self._batch_tensors(subset)
         return float(F.cross_entropy(self.model(xs), ys).item())

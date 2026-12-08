@@ -27,6 +27,7 @@ from .engine_base import (
     TaskSpec,
     TrainStats,
     compute_adapter_rank_diagnostics,
+    select_probe_examples,
 )
 from .spectral_math import CanonicalSVD, canonical_svd_from_factors, factorize_low_rank_sum
 
@@ -99,7 +100,7 @@ class StepOutcome:
     cumulative_erank_ratio: float
     packed_srank: float
     sketch_memory_mb: float
-    probe_summary: Dict[str, float | int] = field(default_factory=dict)
+    probe_summary: Dict[str, float | int | str] = field(default_factory=dict)
 
 
 class CRISPLoRAPacker:
@@ -313,14 +314,81 @@ class CRISPLoRAPacker:
         )
         rel_causal_gain = (float(loss_base) - float(loss_hist)) / (abs(float(loss_base)) + 1e-6)
         global_mean_cos = sum(float(p.cos_alignment.mean().item()) for p in profiles.values()) / max(len(profiles), 1)
-        gate_open = (
+        global_gate_open = (
             rel_causal_gain > self.cfg.rel_causal_gain_threshold
             and global_mean_cos > self.cfg.layer_cos_gate_threshold
         )
+        rel_syn_causal_gain = rel_causal_gain
+        synergy_gate_mode = "global" if global_gate_open else "closed"
+
+        # Candidate layers/modes for reuse:
+        # - under global synergy: layers whose mean alignment exceeds layer_cos_gate_threshold;
+        # - under mixed streams where unrelated packed tasks dilute global loss/mean cos:
+        #   run a zero-hyperparameter counterfactual causal probe activating ONLY candidate
+        #   synergistic modes at W_0 to verify true finite-step loss reduction > threshold.
+        global_cand_layers = {
+            lname
+            for lname, prof in profiles.items()
+            if float(prof.cos_alignment.mean().item()) > self.cfg.layer_cos_gate_threshold
+            and bool(prof.synergistic_mask.any().item())
+        }
+        mode_cand_masks: Dict[str, torch.Tensor] = {
+            lname: prof.synergistic_mask.clone()
+            for lname, prof in profiles.items()
+            if float(prof.cos_alignment.mean().item()) > 0.0 and bool(prof.synergistic_mask.any().item())
+        }
+
+        active_syn_layers: set[str] = set()
+        if global_gate_open:
+            active_syn_layers = global_cand_layers
+        elif self._q_tasks_recorded >= 2 and mode_cand_masks:
+            # Multi-task counterfactual sub-circuit verification (>=2 packed tasks):
+            # Evaluate ONLY candidate synergistic modes on a disjoint stratified holdout from task.train
+            # (eliminating in-sample cherry-picking bias when unrelated tasks mask global rel_causal_gain).
+            sel_examples = select_probe_examples(task.train, self.cfg.probe_examples)
+            sel_ids = {id(ex) for ex in sel_examples}
+            remaining = [ex for ex in task.train if id(ex) not in sel_ids]
+            if remaining:
+                verify_task = TaskSpec(
+                    task_id=task.task_id,
+                    regime=task.regime,
+                    train=select_probe_examples(remaining, self.cfg.probe_examples),
+                    val=[],
+                    test=[],
+                    metric_type=task.metric_type,
+                )
+                # Engine is still at frozen W_0 right after probe_circuits()
+                loss_base_verify = self.engine.compute_probe_task_loss(
+                    verify_task, max_examples=self.cfg.probe_examples
+                )
+            else:
+                verify_task = task
+                loss_base_verify = float(loss_base)
+
+            cand_state: AdapterState = {}
+            for lname, (pb, pa) in self.packed_state.items():
+                keep = mode_cand_masks.get(lname)
+                if keep is None or not bool(keep.any().item()):
+                    cand_state[lname] = (torch.zeros_like(pb), torch.zeros_like(pa))
+                else:
+                    svd_l = svds[lname]
+                    s_masked = svd_l.s.clone()
+                    s_masked[~keep.to(device=s_masked.device)] = 0.0
+                    cand_svd = CanonicalSVD(U=svd_l.U, s=s_masked, V=svd_l.V, scaling=svd_l.scaling)
+                    cand_state[lname] = cand_svd.to_balanced_factors(rank=rank, dtype=pb.dtype)
+            self.engine.set_adapter_state(cand_state)
+            loss_syn_only = self.engine.compute_probe_task_loss(
+                verify_task, max_examples=self.cfg.probe_examples
+            )
+            rel_syn_causal_gain = (float(loss_base_verify) - float(loss_syn_only)) / (
+                abs(float(loss_base_verify)) + 1e-6
+            )
+            if rel_syn_causal_gain > self.cfg.rel_causal_gain_threshold:
+                synergy_gate_mode = "subcircuit"
+                active_syn_layers = set(mode_cand_masks.keys())
 
         for lname, prof in list(profiles.items()):
-            layer_cos = float(prof.cos_alignment.mean().item())
-            if not (gate_open and layer_cos > self.cfg.layer_cos_gate_threshold):
+            if lname not in active_syn_layers:
                 active = ~prof.spare_mask
                 profiles[lname] = LayerCircuitProfile(
                     layer_name=prof.layer_name,
@@ -348,42 +416,78 @@ class CRISPLoRAPacker:
 
         regularizer = self._build_relative_drift_reg(anchor_state, svds, profiles)
 
-        # ---- Build FP32 GPU right-null-space projector Q_prot (carving out V_syn) ----
+        # ---- Build FP32 GPU rank-revealing right-null projector Q_full + row-isolated V_syn carve-out ----
         dev_eng = getattr(self.engine, "device", torch.device("cpu"))
-        proj_cache: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        proj_cache: Dict[
+            str, Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+        ] = {}
         for name, prof in profiles.items():
             svd_h = svds[name]
-            q_parts = []
-            if name in self._q_hist and self._q_hist[name].shape[1] > 0:
-                q_parts.append(self._q_hist[name].to(device=dev_eng, dtype=torch.float32))
-            if bool(prof.protected_mask.any().item()):
-                q_parts.append(svd_h.V[:, prof.protected_mask].to(device=dev_eng, dtype=torch.float32))
-            if not q_parts:
+            has_syn = bool(prof.synergistic_mask.any().item())
+            has_prot = bool(prof.protected_mask.any().item())
+            has_hist = name in self._q_hist and self._q_hist[name].shape[1] > 0
+            if not (has_syn or has_prot or has_hist):
                 continue
-            q_raw = torch.cat(q_parts, dim=1)
-            if bool(prof.synergistic_mask.any().item()):
-                v_syn = svd_h.V[:, prof.synergistic_mask].to(device=dev_eng, dtype=torch.float32)
-                q_raw = q_raw - v_syn @ (v_syn.transpose(0, 1) @ q_raw)
-            valid = q_raw.norm(dim=0) > 1e-2
-            if not bool(valid.any().item()):
-                continue
-            q_prot, _ = torch.linalg.qr(q_raw[:, valid], mode="reduced")
+
+            d_in = svd_h.V.shape[0]
             max_c = max(
                 1,
-                min(int(self.cfg.sketch_max_cols) + rank, int(round(q_raw.shape[0] * float(self.cfg.q_hist_max_frac)))),
+                min(int(self.cfg.sketch_max_cols) + rank, int(round(d_in * float(self.cfg.q_hist_max_frac)))),
             )
-            q_prot = q_prot[:, :max_c].contiguous()
+
+            # Place orthonormal V_syn then V_prot first so span(V_syn) <= span(Q_full) holds exactly,
+            # then append the rank-revealing residual of Q_hist orthogonal to V_active (zero QR noise cols).
+            v_blocks = []
+            if has_syn:
+                v_blocks.append(svd_h.V[:, prof.synergistic_mask].to(device=dev_eng, dtype=torch.float32))
+            if has_prot:
+                v_blocks.append(svd_h.V[:, prof.protected_mask].to(device=dev_eng, dtype=torch.float32))
+            v_act = torch.cat(v_blocks, dim=1) if v_blocks else None
+
+            q_blocks = [v_act] if v_act is not None else []
+            if has_hist:
+                q_rem = self._q_hist[name].to(device=dev_eng, dtype=torch.float32)
+                if v_act is not None:
+                    q_rem = q_rem - v_act @ (v_act.transpose(0, 1) @ q_rem)
+                valid = q_rem.norm(dim=0) > 1e-3
+                if bool(valid.any().item()):
+                    q_r, r_r = torch.linalg.qr(q_rem[:, valid], mode="reduced")
+                    u_r, s_r, _ = torch.linalg.svd(r_r, full_matrices=False)
+                    keep = s_r > (1e-4 * s_r[0].clamp(min=1e-12))
+                    if bool(keep.any().item()):
+                        q_blocks.append(q_r @ u_r[:, keep])
+            if not q_blocks:
+                continue
+
+            q_full = torch.cat(q_blocks, dim=1)[:, :max_c].contiguous()
+            v_syn_t: Optional[torch.Tensor] = None
+            sm_idx_t: Optional[torch.Tensor] = None
+            if has_syn:
+                v_syn_t = svd_h.V[:, prof.synergistic_mask].to(device=dev_eng, dtype=torch.float32).contiguous()
+                sm_idx_t = prof.synergistic_mask.to(device=dev_eng)
+
             _, pa0 = anchor_state[name]
-            proj_cache[name] = (q_prot, pa0.to(device=dev_eng, dtype=torch.float32).contiguous())
+            proj_cache[name] = (
+                q_full,
+                pa0.to(device=dev_eng, dtype=torch.float32).contiguous(),
+                v_syn_t,
+                sm_idx_t,
+            )
 
         @torch.no_grad()
         def superposition_post_step(live_ba: Dict[str, Tuple[torch.Tensor, torch.Tensor]]) -> None:
-            for name, (qp, a0) in proj_cache.items():
+            for name, (qf, a0, v_syn_t, sm_idx_t) in proj_cache.items():
                 if name not in live_ba:
                     continue
                 _, a_cur = live_ba[name]
                 da = a_cur.detach().float() - a0
-                da_orth = da - (da @ qp) @ qp.transpose(0, 1)
+                # Non-synergistic rows stay strictly orthogonal to full historical subspace Q_full
+                da_orth = da - (da @ qf) @ qf.transpose(0, 1)
+                # Carve out V_syn strictly on verified synergistic rows ONLY:
+                # since span(V_syn) <= span(Q_full), I - P_{Q_full \cap V_syn^perp} = I - P_{Q_full} + P_{V_syn}.
+                if v_syn_t is not None and sm_idx_t is not None:
+                    da_sm = da[sm_idx_t]
+                    da_orth[sm_idx_t] = da_orth[sm_idx_t] + (da_sm @ v_syn_t) @ v_syn_t.transpose(0, 1)
                 a_cur.copy_((a0 + da_orth).to(dtype=a_cur.dtype))
 
         lr_b_scale = (1.0 - rho_prot) + rho_prot * (1.0 / math.sqrt(n_prot))
@@ -417,24 +521,44 @@ class CRISPLoRAPacker:
                 sm = prof.synergistic_mask
                 beta_syn = compute_synergistic_trust_step(prof.bures_conflict, synergistic_mass=n_syn)
                 v_syn = svds[name].V[:, sm].to(dtype=torch.float32, device=ta.device)
-                da_f = ta.float() - pa.float()
-                da_syn_proj = (da_f @ v_syn) @ v_syn.transpose(0, 1)
-                da_priv = da_f - da_syn_proj
-                ta_eff = (pa.float() + da_priv + beta_syn * da_syn_proj).to(dtype=ta.dtype)
+                # Apply V_syn trust damping strictly to synergistic rows sm (protected rows are orthogonal to Q_full)
+                da_sm = ta[sm, :].float() - pa[sm, :].float()
+                da_syn_proj = (da_sm @ v_syn) @ v_syn.transpose(0, 1)
+                da_priv = da_sm - da_syn_proj
+                ta_f = ta_eff.float()
+                ta_f[sm, :] = pa[sm, :].float() + da_priv + beta_syn * da_syn_proj
+                ta_eff = ta_f.to(dtype=ta.dtype)
                 tb_f = tb_eff.float()
                 pb_f = pb.float()
                 tb_f[:, sm] = (1.0 - beta_syn) * pb_f[:, sm] + beta_syn * tb_f[:, sm]
                 tb_eff = tb_f.to(dtype=tb.dtype)
 
+            beta_prot = compute_protected_trust_step(
+                loss_base, loss_hist, prof.bures_conflict, protected_mass=n_prot
+            )
             if bool(prof.protected_mask.any().item()):
                 pm = prof.protected_mask
                 tb_f = tb_eff.float()
                 pb_f = pb.float()
-                beta_prot = compute_protected_trust_step(
-                    loss_base, loss_hist, prof.bures_conflict, protected_mass=n_prot
-                )
                 tb_f[:, pm] = (1.0 - beta_prot) * pb_f[:, pm] + beta_prot * tb_f[:, pm]
                 tb_eff = tb_f.to(dtype=tb.dtype)
+
+            # Norm-preserving spare-slot leakage cap: keep 100% plasticity on the new-task right-null
+            # component (da_sp orthogonal to Q_full), while capping ||tb[:, j]|| * ||gamma_j * pa[j, :]||
+            # <= ||pb[:, j]|| * ||pa[j, :]|| = s_j / scaling so growing spare columns tb[:, j] cannot
+            # amplify residual non-zero tail rows pa[j, :] on historical inputs.
+            if bool(prof.spare_mask.any().item()):
+                sp = prof.spare_mask
+                pb_sp = pb[:, sp].float()
+                tb_sp = tb_eff[:, sp].float()
+                pa_sp = pa[sp, :].float()
+                da_sp = ta_eff[sp, :].float() - pa_sp
+                pb_norm = pb_sp.norm(dim=0)
+                tb_norm = tb_sp.norm(dim=0)
+                gamma = (pb_norm / tb_norm.clamp(min=1e-12)).clamp(max=1.0)
+                ta_f = ta_eff.float()
+                ta_f[sp, :] = gamma.unsqueeze(1) * pa_sp + da_sp
+                ta_eff = ta_f.to(dtype=ta.dtype)
 
             db, da = factorize_low_rank_sum([(scaling * tb_eff, ta_eff), (-scaling * pb, pa)], rank=rank, scaling=1.0)
             delta_eranks.append(compute_adapter_rank_diagnostics({name: (db, da)}, scaling=1.0)["mean_erank"])
@@ -459,6 +583,8 @@ class CRISPLoRAPacker:
         ps = self._summarize_profiles(profiles)
         ps["mean_q_hist_fill"] = round(sum(q_ratios) / max(len(q_ratios), 1), 4)
         ps["rel_causal_gain"] = round(float(rel_causal_gain), 4)
+        ps["rel_syn_causal_gain"] = round(float(rel_syn_causal_gain), 4)
+        ps["synergy_gate_mode"] = synergy_gate_mode
         ps["rho_prot"] = round(float(rho_prot), 4)
         ps["n_prot_mass"] = round(float(n_prot), 3)
         ps["n_syn_mass"] = round(float(n_syn), 3)

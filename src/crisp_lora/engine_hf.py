@@ -3,8 +3,10 @@
 Engineering invariants:
 - Single frozen base LLM loaded ONCE in BF16 (zero copy.deepcopy VRAM duplication).
 - Response-only Cross-Entropy loss masking (labels = -100 on prompt tokens).
-- Format-decoupled single-token choice-restricted CE inside causal circuit probes.
-- Streaming hooks inside probe_circuits / extract_input_basis always removed in try/finally.
+- Format-decoupled conditional choice-restricted CE (both single-token and multi-token choices)
+  inside causal circuit probes, with fallback to response CE on open-ended tasks.
+- Streaming hooks inside probe_circuits / extract_input_basis always removed in try/finally,
+  and padding tokens are masked out before input-subspace SVD extraction.
 - Direct PEFT adapter export via save_peft_adapter() with 0% inference routing overhead.
 """
 
@@ -29,6 +31,7 @@ from .engine_base import (
     TaskExample,
     TaskSpec,
     TrainStats,
+    select_probe_examples,
 )
 from .spectral_math import CanonicalSVD, canonical_svd_from_factors
 
@@ -192,55 +195,127 @@ class HfSingleLoRAEngine(BaseSingleLoRAEngine):
             for name, (b, a) in st.items()
         }
 
-    def _forward_probe_loss(self, batch_ex: List[TaskExample]) -> torch.Tensor:
-        """Compute format-decoupled conditional choice CE when choices are single tokens, else response CE."""
-        choice_ids_list: List[List[int]] = []
+    def _classify_probe_mode(
+        self,
+        examples: List[TaskExample],
+        *,
+        max_multi_token_choices: int = 16,
+    ) -> Tuple[str, Optional[List[List[List[int]]]], Optional[List[int]]]:
+        """Classify probe examples into single-token choice, multi-token choice, or response CE."""
+        if not examples:
+            return "response_ce", None, None
+
+        choice_toks_list: List[List[List[int]]] = []
         gold_indices: List[int] = []
-        can_use_choice_ce = True
-        for ex in batch_ex:
+        all_single_tok = True
+
+        for ex in examples:
             choices = ex.meta.get("choices")
-            if not choices:
-                can_use_choice_ce = False
-                break
-            cids: List[int] = []
+            if not choices or len(choices) < 2:
+                return "response_ce", None, None
+            ex_toks: List[List[int]] = []
             gold_idx = -1
+            target_norm = ex.target.strip().lower()
             for idx, c in enumerate(choices):
                 toks = self.tokenizer.encode(" " + str(c).strip(), add_special_tokens=False)
+                if not toks:
+                    return "response_ce", None, None
                 if len(toks) != 1:
-                    can_use_choice_ce = False
-                    break
-                cids.append(toks[0])
-                if str(c).strip().lower() == ex.target.strip().lower():
+                    all_single_tok = False
+                ex_toks.append(toks)
+                if str(c).strip().lower() == target_norm:
                     gold_idx = idx
-            if not can_use_choice_ce or gold_idx < 0:
-                can_use_choice_ce = False
-                break
-            choice_ids_list.append(cids)
+            if gold_idx < 0:
+                return "response_ce", None, None
+            choice_toks_list.append(ex_toks)
             gold_indices.append(gold_idx)
 
-        if can_use_choice_ce and batch_ex:
-            pad_id = self.tokenizer.pad_token_id
-            prompt_seqs = []
-            prompt_lens = []
-            for ex in batch_ex:
-                pids = self.tokenizer.encode(ex.prompt, add_special_tokens=True)
-                max_p = max(16, self.max_seq_len - 2)
-                if len(pids) > max_p:
-                    pids = pids[-max_p:]
-                prompt_seqs.append(pids)
-                prompt_lens.append(len(pids))
-            max_len = max(prompt_lens)
-            inp = torch.full((len(batch_ex), max_len), pad_id, dtype=torch.long, device=self.device)
-            mask = torch.zeros((len(batch_ex), max_len), dtype=torch.long, device=self.device)
-            for i, seq in enumerate(prompt_seqs):
-                inp[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=self.device)
-                mask[i, : len(seq)] = 1
-            logits = self.model(input_ids=inp, attention_mask=mask).logits
-            losses = []
-            for i, (cids, g_idx, plen) in enumerate(zip(choice_ids_list, gold_indices, prompt_lens)):
-                c_logits = logits[i, plen - 1, cids].float().unsqueeze(0)
-                tgt = torch.tensor([g_idx], dtype=torch.long, device=self.device)
-                losses.append(F.cross_entropy(c_logits, tgt))
+        if all_single_tok:
+            return "single_token_choice", choice_toks_list, gold_indices
+
+        if all(len(ct) <= max_multi_token_choices for ct in choice_toks_list):
+            return "multi_token_choice", choice_toks_list, gold_indices
+
+        return "response_ce", None, None
+
+    def _forward_single_token_choice_loss(
+        self,
+        batch_ex: List[TaskExample],
+        choice_toks_batch: List[List[List[int]]],
+        gold_indices: List[int],
+    ) -> torch.Tensor:
+        pad_id = self.tokenizer.pad_token_id
+        prompt_seqs = []
+        prompt_lens = []
+        for ex in batch_ex:
+            pids = self.tokenizer.encode(ex.prompt, add_special_tokens=True)
+            max_p = max(16, self.max_seq_len - 2)
+            if len(pids) > max_p:
+                pids = pids[-max_p:]
+            prompt_seqs.append(pids)
+            prompt_lens.append(len(pids))
+        max_len = max(prompt_lens)
+        inp = torch.full((len(batch_ex), max_len), pad_id, dtype=torch.long, device=self.device)
+        mask = torch.zeros((len(batch_ex), max_len), dtype=torch.long, device=self.device)
+        for i, seq in enumerate(prompt_seqs):
+            inp[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=self.device)
+            mask[i, : len(seq)] = 1
+        logits = self.model(input_ids=inp, attention_mask=mask).logits
+        losses = []
+        for i, (ctoks, g_idx, plen) in enumerate(zip(choice_toks_batch, gold_indices, prompt_lens)):
+            cids = [t[0] for t in ctoks]
+            c_logits = logits[i, plen - 1, cids].float().unsqueeze(0)
+            tgt = torch.tensor([g_idx], dtype=torch.long, device=self.device)
+            losses.append(F.cross_entropy(c_logits, tgt))
+        return torch.stack(losses).mean()
+
+    def _forward_multi_token_choice_loss_single(
+        self,
+        ex: TaskExample,
+        choice_toks: List[List[int]],
+        gold_idx: int,
+    ) -> torch.Tensor:
+        """Format-decoupled conditional choice CE over length-normalized candidate log-likelihoods."""
+        pad_id = self.tokenizer.pad_token_id
+        prompt_ids = self.tokenizer.encode(ex.prompt, add_special_tokens=True)
+        max_c_len = max(len(t) for t in choice_toks)
+        max_p = max(16, self.max_seq_len - max_c_len)
+        if len(prompt_ids) > max_p:
+            prompt_ids = prompt_ids[-max_p:]
+
+        seqs = [prompt_ids + c_toks for c_toks in choice_toks]
+        max_len = max(len(s) for s in seqs)
+        n_choices = len(seqs)
+        inp = torch.full((n_choices, max_len), pad_id, dtype=torch.long, device=self.device)
+        mask = torch.zeros((n_choices, max_len), dtype=torch.long, device=self.device)
+        for m, seq in enumerate(seqs):
+            inp[m, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=self.device)
+            mask[m, : len(seq)] = 1
+
+        logits = self.model(input_ids=inp, attention_mask=mask).logits
+        start_pos = len(prompt_ids) - 1
+        choice_scores = []
+        for m, c_toks in enumerate(choice_toks):
+            cand_logits = logits[m, start_pos : start_pos + len(c_toks)].float()
+            log_probs = F.log_softmax(cand_logits, dim=-1)
+            target_t = torch.tensor(c_toks, dtype=torch.long, device=self.device)
+            token_lps = log_probs.gather(-1, target_t.unsqueeze(-1)).squeeze(-1)
+            choice_scores.append(token_lps.mean())
+
+        scores = torch.stack(choice_scores, dim=0).unsqueeze(0)
+        tgt = torch.tensor([gold_idx], dtype=torch.long, device=self.device)
+        return F.cross_entropy(scores, tgt)
+
+    def _forward_probe_loss(self, batch_ex: List[TaskExample]) -> torch.Tensor:
+        """Compute format-decoupled conditional choice CE (single- or multi-token), else response CE."""
+        mode, choice_toks_list, gold_indices = self._classify_probe_mode(batch_ex)
+        if mode == "single_token_choice" and choice_toks_list is not None and gold_indices is not None:
+            return self._forward_single_token_choice_loss(batch_ex, choice_toks_list, gold_indices)
+        if mode == "multi_token_choice" and choice_toks_list is not None and gold_indices is not None:
+            losses = [
+                self._forward_multi_token_choice_loss_single(ex, ctoks, g_idx)
+                for ex, ctoks, g_idx in zip(batch_ex, choice_toks_list, gold_indices)
+            ]
             return torch.stack(losses).mean()
 
         batch = self._encode_supervised_batch(batch_ex)
@@ -250,16 +325,41 @@ class HfSingleLoRAEngine(BaseSingleLoRAEngine):
     def compute_probe_task_loss(self, task: TaskSpec, *, max_examples: int = 12) -> float:
         was_training = self.model.training
         self.model.eval()
-        subset = task.train[:max_examples]
+        subset = select_probe_examples(task.train, max_examples)
+        if not subset:
+            return 0.0
+        mode, choice_toks_list, gold_indices = self._classify_probe_mode(subset)
         bs = min(4, max(1, len(subset)))
-        vals = []
+        weighted_sum = 0.0
+        total_n = 0
         try:
-            for i in range(0, len(subset), bs):
-                vals.append(float(self._forward_probe_loss(subset[i : i + bs]).item()))
+            if mode == "multi_token_choice" and choice_toks_list is not None and gold_indices is not None:
+                for ex, ctoks, g_idx in zip(subset, choice_toks_list, gold_indices):
+                    weighted_sum += float(self._forward_multi_token_choice_loss_single(ex, ctoks, g_idx).item())
+                    total_n += 1
+            elif mode == "single_token_choice" and choice_toks_list is not None and gold_indices is not None:
+                for i in range(0, len(subset), bs):
+                    chunk = subset[i : i + bs]
+                    val = float(
+                        self._forward_single_token_choice_loss(
+                            chunk,
+                            choice_toks_list[i : i + bs],
+                            gold_indices[i : i + bs],
+                        ).item()
+                    )
+                    weighted_sum += val * len(chunk)
+                    total_n += len(chunk)
+            else:
+                for i in range(0, len(subset), bs):
+                    chunk = subset[i : i + bs]
+                    batch = self._encode_supervised_batch(chunk)
+                    val = float(self.model(**batch).loss.item())
+                    weighted_sum += val * len(chunk)
+                    total_n += len(chunk)
         finally:
             if was_training:
                 self.model.train()
-        return float(sum(vals) / max(len(vals), 1))
+        return float(weighted_sum / max(total_n, 1))
 
     def probe_circuits(
         self,
@@ -273,13 +373,16 @@ class HfSingleLoRAEngine(BaseSingleLoRAEngine):
     ) -> Tuple[Dict[str, LayerCircuitProfile], float, float]:
         t0 = time.perf_counter()
         acc = OnlineCircuitAccumulator(svds, hist_input_sketches=hist_input_sketches)
-        subset = task.train[:max_examples]
+        subset = select_probe_examples(task.train, max_examples)
+        mode, choice_toks_list, gold_indices = self._classify_probe_mode(subset)
         probe_bs = min(4, max(1, len(subset)))
 
         cached_in: Dict[str, torch.Tensor] = {}
         hooks = []
         was_training = self.model.training
         self.model.eval()
+        weighted_loss_sum = 0.0
+        total_n = 0
         try:
             for name, mod in self._lora_layers.items():
                 def make_fwd(lname: str):
@@ -299,16 +402,43 @@ class HfSingleLoRAEngine(BaseSingleLoRAEngine):
                 hooks.append(mod.register_forward_hook(make_fwd(name)))
                 hooks.append(mod.register_full_backward_hook(make_bwd(name)))
 
-            batch_losses: List[float] = []
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", message="Full backward hook is firing.*")
-                for i in range(0, len(subset), probe_bs):
-                    self.model.zero_grad(set_to_none=True)
-                    loss = self._forward_probe_loss(subset[i : i + probe_bs])
-                    batch_losses.append(float(loss.detach().item()))
-                    loss.backward()
-                    self.model.zero_grad(set_to_none=True)
-                    cached_in.clear()
+                if mode == "multi_token_choice" and choice_toks_list is not None and gold_indices is not None:
+                    # Per-example backward keeps peak batch size bounded by n_choices (OOM-safe on 8B LLMs)
+                    for ex, ctoks, g_idx in zip(subset, choice_toks_list, gold_indices):
+                        self.model.zero_grad(set_to_none=True)
+                        loss = self._forward_multi_token_choice_loss_single(ex, ctoks, g_idx)
+                        weighted_loss_sum += float(loss.detach().item())
+                        total_n += 1
+                        loss.backward()
+                        self.model.zero_grad(set_to_none=True)
+                        cached_in.clear()
+                elif mode == "single_token_choice" and choice_toks_list is not None and gold_indices is not None:
+                    for i in range(0, len(subset), probe_bs):
+                        chunk = subset[i : i + probe_bs]
+                        self.model.zero_grad(set_to_none=True)
+                        loss = self._forward_single_token_choice_loss(
+                            chunk,
+                            choice_toks_list[i : i + probe_bs],
+                            gold_indices[i : i + probe_bs],
+                        )
+                        weighted_loss_sum += float(loss.detach().item()) * len(chunk)
+                        total_n += len(chunk)
+                        loss.backward()
+                        self.model.zero_grad(set_to_none=True)
+                        cached_in.clear()
+                else:
+                    for i in range(0, len(subset), probe_bs):
+                        chunk = subset[i : i + probe_bs]
+                        self.model.zero_grad(set_to_none=True)
+                        batch = self._encode_supervised_batch(chunk)
+                        loss = self.model(**batch).loss
+                        weighted_loss_sum += float(loss.detach().item()) * len(chunk)
+                        total_n += len(chunk)
+                        loss.backward()
+                        self.model.zero_grad(set_to_none=True)
+                        cached_in.clear()
         finally:
             for h in hooks:
                 h.remove()
@@ -317,7 +447,7 @@ class HfSingleLoRAEngine(BaseSingleLoRAEngine):
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        mean_loss = float(sum(batch_losses) / max(len(batch_losses), 1))
+        mean_loss = float(weighted_loss_sum / max(total_n, 1))
         profiles = acc.finalize(
             overlap_threshold=overlap_threshold,
             synergy_cos_threshold=synergy_cos_threshold,
@@ -516,9 +646,10 @@ class HfSingleLoRAEngine(BaseSingleLoRAEngine):
         energy_threshold: float = 0.90,
         max_dims_per_task: int = 32,
     ) -> Dict[str, torch.Tensor]:
-        subset = task.train[:max_examples]
+        subset = select_probe_examples(task.train, max_examples)
         probe_bs = min(4, max(1, len(subset)))
         buckets: Dict[str, List[torch.Tensor]] = {name: [] for name in self._lora_layers}
+        current_mask: List[Optional[torch.Tensor]] = [None]
         hooks = []
         was_training = self.model.training
         self.model.eval()
@@ -527,6 +658,12 @@ class HfSingleLoRAEngine(BaseSingleLoRAEngine):
                 def make_fwd(lname: str):
                     def fwd_hook(_m, inp, _out):
                         x = inp[0].detach().reshape(-1, inp[0].shape[-1])
+                        am = current_mask[0]
+                        if am is not None and am.numel() == x.shape[0]:
+                            am_dev = am if am.device == x.device else am.to(device=x.device)
+                            x = x[am_dev]
+                        if x.shape[0] == 0:
+                            return
                         if x.shape[0] > 32:
                             step = max(1, x.shape[0] // 32)
                             x = x[::step][:32]
@@ -536,8 +673,11 @@ class HfSingleLoRAEngine(BaseSingleLoRAEngine):
 
             for i in range(0, len(subset), probe_bs):
                 batch = self._encode_supervised_batch(subset[i : i + probe_bs])
+                current_mask[0] = batch["attention_mask"].reshape(-1).bool()
                 _ = self.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+                current_mask[0] = None
         finally:
+            current_mask[0] = None
             for h in hooks:
                 h.remove()
             if was_training:
