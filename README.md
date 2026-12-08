@@ -54,10 +54,10 @@ Evaluated on **DeepSeek-R1-Distill-Llama-8B** (BF16, `r=16`, 128 `q/k/v/o_proj` 
 
 | Benchmark | Tasks | `AA` (%) ↑ | `AIA` (%) ↑ | `HM` (%) ↑ | `BWT` (%) ↑ | `Gen-Δ` (pp) ↑ | `T*` ↑ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **NLP-8** | 8 | 78.59 | 82.29 | 60.21 | -2.86 | -1.47 | 8 / 8 |
-| **BBH-8** | 8 | 66.73 | 72.71 | 58.38 | -2.65 | +1.61 | 8 / 8 |
-| **SuperNI-12** | 12 | 77.47 | 79.06 | 61.17 | -1.42 | +0.27 | 12 / 12 |
-| **3-Benchmark Average** | **28** | **74.26** | **78.02** | **59.92** | **-2.31** | **+0.14** | **100.0%** |
+| **NLP-8** | 8 | 79.22 | 84.20 | 61.06 | -1.61 | -0.59 | 8 / 8 |
+| **BBH-8** | 8 | 65.38 | 72.40 | 58.10 | -3.03 | +2.01 | 8 / 8 |
+| **SuperNI-12** | 12 | 77.60 | 80.45 | 61.69 | -0.71 | +0.92 | 12 / 12 |
+| **3-Benchmark Average** | **28** | **74.07** | **79.02** | **60.28** | **-1.78** | **+0.78** | **100.0%** |
 
 > `AA`: Final Average Accuracy across all seen tasks; `AIA`: Average Incremental Accuracy over stages $1 \dots T$; `HM`: Harmonic Mean of final `AA` and unseen general capability (`MMLU`); `BWT`: Backward Transfer; `T*`: Capacity Phase Transition horizon (stages retaining $\ge 85\%$ of oracle).
 
