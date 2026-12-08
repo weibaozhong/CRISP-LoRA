@@ -121,7 +121,7 @@ class BaseSingleLoRAEngine(ABC):
         max_examples: int = 12,
         overlap_threshold: float = 0.5,
         synergy_cos_threshold: float = 0.05,
-        conflict_gate_threshold: float = 0.65,
+        hist_input_sketches: Optional[Dict[str, Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> Tuple[Dict[str, LayerCircuitProfile], float, float]:
         """Run lightweight first-order probe at current adapter; return (profiles, mean_loss, wall_sec)."""
 
@@ -154,7 +154,7 @@ class BaseSingleLoRAEngine(ABC):
         energy_threshold: float = 0.90,
         max_dims_per_task: int = 32,
     ) -> Dict[str, torch.Tensor]:
-        """Extract top-k orthonormal input activation basis (d_in, k) per LoRA layer."""
+        """Extract top-k unit-Frobenius energy-weighted input covariance factor (d_in, k) per LoRA layer."""
 
     @abstractmethod
     def compute_probe_task_loss(self, task: TaskSpec, *, max_examples: int = 12) -> float:

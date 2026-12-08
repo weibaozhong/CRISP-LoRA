@@ -22,29 +22,29 @@
 flowchart LR
     A["Packed Single LoRA (B, A)"] --> B["Canonical QR-SVD Coordinates (U, s, V)"]
     B --> C["W0 Format-Decoupled Causal Circuit Probe"]
-    C --> D{"Dual Synergy Gate (Causal Loss Gain & Cos Alignment & Bures Conflict)"}
+    C --> D{"Dual Synergy Gate (Causal Loss Gain & Directional Cos Alignment)"}
     D -->|"Synergistic Mode (V_syn)"| E["Carve Out V_syn & Controlled Concept-Circuit Reuse"]
-    D -->|"Protected Mode (V_prot)"| F["Right-Null Superposition (Q_prot) + Bayesian Anti-Recency"]
-    E --> G["Decoupled Consolidation & Canonical QR-SVD Re-Balancing"]
+    D -->|"Protected Mode (V_prot)"| F["Right-Null Superposition (Q_prot) + Harmonic Trust Region"]
+    E --> G["Bures-Modulated Decoupled Consolidation & Lossless QR-SVD Re-Balancing"]
     F --> G
-    G --> H["O(1) Equal-Task-Weight BF16 Input Sketch Update"]
+    G --> H["O(1) Equal-Task-Weight BF16 Input Covariance Sketch Update"]
     H --> I["Single Fixed-Rank-r PEFT Adapter (0% Routing Overhead)"]
 ```
 
 ### Core Mechanisms
 
 1. **Gauge-Invariant Canonical QR-SVD Coordinates** (`src/crisp_lora/spectral_math.py`)
-   - Represents the low-rank adapter $s \cdot B A$ in canonical bi-orthogonal SVD coordinates $(U, \Sigma, V)$ via exact reduced QR-SVD without ever materializing dense $d_{\text{out}} \times d_{\text{in}}$ matrices, eliminating $(BQ, Q^{-1}A)$ rotational gauge ambiguity.
+   - Represents the low-rank adapter $s \cdot B A$ in canonical bi-orthogonal SVD coordinates $(U, \Sigma, V)$ via exact reduced QR-SVD without ever materializing dense $d_{\text{out}} \times d_{\text{in}}$ matrices, eliminating $(BQ, Q^{-1}A)$ rotational gauge ambiguity. Because $B_{\text{eff}} A_{\text{eff}}$ has rank $\le r$, post-consolidation QR-SVD re-balancing is exact with zero truncation error.
 2. **Base-Model ($W_0$) Causal Circuit Probe & Dual Synergy Gate** (`src/crisp_lora/circuit_probe.py`)
-   - Probes incoming task $t$ at the frozen base model $W_0$ (using format-decoupled conditional choice cross-entropy when applicable) to measure per-mode activation overlap, directional gradient alignment, and layer-level $r \times r$ Bures covariance conflict.
-   - Activates concept-circuit reuse **only** when the historical adapter achieves positive causal loss gain and aligned directional geometry; otherwise protects all active modes to prevent negative transfer.
-3. **Rank-Preserving Right-Null-Space Superposition with $O(1)$ Sketch** (`src/crisp_lora/packer.py`)
+   - Probes incoming task $t$ at the frozen base model $W_0$ (using format-decoupled conditional choice cross-entropy when choices are single tokens) to measure per-mode activation overlap, gauge- and sign-invariant directional gradient alignment, and layer-level $r \times r$ Bures conflict $d_{\text{Bures}}(\ell) \in [0, 1]$ between the projected historical input covariance $\tilde{C}_{\text{hist}}^{(V)} \propto V^\top Q_{\text{hist}} \operatorname{diag}(s_{\text{hist}}^2) Q_{\text{hist}}^\top V$ and incoming input covariance $\tilde{C}_{\text{cur}}^{(V)} \propto V^\top \hat{\Sigma}_{x,t} V$.
+   - The Dual Synergy Gate activates concept-circuit reuse **only** when both finite-step causal loss gain and directional cosine alignment are positive; otherwise all active modes are protected, while $d_{\text{Bures}}(\ell)$ continuously modulates the layer-wise consolidation trust region without brittle hard cutoffs.
+3. **Rank-Preserving Right-Null-Space Superposition with $O(1)$ Covariance Sketch** (`src/crisp_lora/packer.py`)
    - Projects post-step $\Delta A$ updates onto the orthogonal complement of historical input subspaces $Q_{\text{prot}}$ (carving out any verified synergistic subspace $V_{\text{syn}}$), enabling multi-task superposition inside a single fixed rank-$r$ LoRA.
-   - Maintains an equal-task-weight $O(1)$ constant-memory BF16 input sketch capped at $K$ columns per layer ($\le 256\text{ MB}$ total on 8B LLMs) with zero recency eviction.
-4. **Zero-Constant Harmonic Bayesian Anti-Recency** (`src/crisp_lora/packer.py`)
-   - Accumulates continuous dual posterior masses $N_{\text{prot}} \leftarrow N_{\text{prot}} + \rho_{\text{prot},t}$ and $N_{\text{syn}} \leftarrow N_{\text{syn}} + (1 - \rho_{\text{prot},t})$, scales `lora_B` learning rate smoothly by $(1 - \rho_{\text{prot}}) + \rho_{\text{prot}} / \sqrt{N_{\text{prot}}}$, and consolidates modes via parameter-free harmonic trust regions:
+   - Records every task $1 \dots T$ into an equal-task-weight $O(1)$ constant-memory BF16 input sketch $(Q_{\text{hist}}, s_{\text{hist}})$ capped at $K$ columns per layer ($\le 256\text{ MB}$ total on 8B LLMs), preserving unit-trace energy weighting for both Eckart–Young sketch truncation and zero-extra-memory Bures covariance comparison.
+4. **Parameter-Free Harmonic–Sublinear Trust-Region Consolidation** (`src/crisp_lora/packer.py`)
+   - Accumulates continuous dual task masses $N_{\text{prot}} \leftarrow N_{\text{prot}} + \rho_{\text{prot},t}$ and $N_{\text{syn}} \leftarrow N_{\text{syn}} + (1 - \rho_{\text{prot},t})$, scales `lora_B` learning rate smoothly by $(1 - \rho_{\text{prot}}) + \rho_{\text{prot}} / \sqrt{N_{\text{prot}}}$, and consolidates modes using a trust-region schedule with zero heuristic blending constants:
      $$\beta_{\ell,t}^{\text{prot}} = \frac{1}{N_{\text{prot}}\,\bigl(1 + \kappa_t + d_{\text{Bures}}(\ell)\bigr)}, \qquad \beta_{\ell,t}^{\text{syn}} = \frac{1}{\sqrt{N_{\text{syn}}}\,\bigl(1 + d_{\text{Bures}}(\ell)\bigr)}$$
-     guaranteeing a non-exponential $\ge 1/T$ retained weight lower bound across long task streams with zero heuristic blending constants.
+     where $\beta_{\ell,t}^{\text{prot}} \le 1/N_{\text{prot}}$ is a conservative harmonic precision-weighted bound on conjugate Gaussian precision accumulation and $\beta_{\ell,t}^{\text{syn}}$ follows a sublinear Robbins–Monro co-adaptation rate. Under exact right-null isolation, lossless rank-$r$ re-balancing preserves a non-exponential $\prod_{t=2}^{T}(1-\beta_t) \ge 1/T$ retention factor on the initial response $\Delta W_1 x_1$, up to output-basis drift and the $O(1)$ sketch truncation residual $e_t = (I - P_{Q_{\text{prot}}^{(t)}})x_1$ once cumulative task dims exceed $K$.
 
 ---
 

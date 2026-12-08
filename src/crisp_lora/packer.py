@@ -3,8 +3,9 @@
 Maintains ONE frozen-base, fixed-rank-r LoRA adapter across sequential tasks with:
   1. Gauge-invariant canonical QR-SVD coordinates (zero dense matrix materialization).
   2. Fused base-model (W_0) format-decoupled causal circuit probe + scale-invariant per-layer gate.
-  3. Rank-preserving right-null-space superposition backed by an O(1) equal-task-weight BF16 sketch.
-  4. Zero-constant Harmonic Bayesian anti-recency (continuous dual masses N_prot, N_syn; provable 1/T lower bound).
+  3. Rank-preserving right-null-space superposition backed by an O(1) equal-task-weight BF16 covariance sketch.
+  4. Parameter-free harmonic-sublinear trust-region consolidation (continuous dual masses N_prot, N_syn;
+     non-exponential >= 1/T retention lower bound under exact right-null isolation, modulo O(1) sketch residual).
 
 Deployment overhead: strictly 0% inference routing latency, 0% replay data, 1 standard rank-r LoRA.
 """
@@ -37,12 +38,15 @@ def compute_protected_trust_step(
     protected_mass: float = 1.0,
     eps: float = 1e-6,
 ) -> float:
-    """Zero-constant Exact Harmonic Bayesian trust region for protected output basis B[:, prot]:
+    """Parameter-free harmonic precision-weighted trust step for protected output basis B[:, prot]:
 
         kappa_t = max(0, (L_t(W_hist) - L_t(W_0)) / (|L_t(W_0)| + eps))
         beta_prot(l, t) = 1 / (N_prot * (1 + kappa_t + d_Bures(l)))
 
-    Guarantees a non-exponential >= 1/T retained weight lower bound across tasks 1..T.
+    Acts as a conservative lower bound (<= 1 / N_prot) on conjugate Gaussian precision accumulation
+    with conflict-inflated observation variance, yielding a non-exponential >= 1/T telescoping
+    retention factor on the initial response under exact right-null isolation (modulo O(1) sketch
+    truncation residual when cumulative task subspaces exceed the column cap K).
     """
     kappa = max(0.0, (float(loss_hist) - float(loss_base)) / (abs(float(loss_base)) + eps))
     d_bures = max(0.0, min(1.0, float(bures_conflict)))
@@ -54,7 +58,7 @@ def compute_synergistic_trust_step(
     bures_conflict: float,
     synergistic_mass: float = 1.0,
 ) -> float:
-    """Zero-constant Symmetric Bayesian trust region for verified synergistic circuit modes:
+    """Parameter-free sublinear (Robbins-Monro) co-adaptation trust step for verified synergistic modes:
 
         beta_syn(l, t) = 1 / (sqrt(N_syn) * (1 + d_Bures(l)))
     """
@@ -118,7 +122,7 @@ class CRISPLoRAPacker:
             k: torch.empty((0,), dtype=torch.float32) for k in self.packed_state
         }
         self._q_tasks_recorded: int = 0
-        # Continuous dual posterior masses (protected vs synergistic)
+        # Continuous dual task masses (protected vs synergistic)
         self._n_prot_mass: float = 1.0
         self._n_syn_mass: float = 1.0
 
@@ -205,8 +209,10 @@ class CRISPLoRAPacker:
             if q_old.shape[1] == 0:
                 u_sk, s_sk, _ = torch.linalg.svd(cand_weighted, full_matrices=False)
                 k_keep = min(max_cols, u_sk.shape[1])
+                s_kept = s_sk[:k_keep]
+                s_kept = s_kept / s_kept.norm().clamp(min=1e-12)
                 self._q_hist[name] = u_sk[:, :k_keep].to(device="cpu", dtype=self._sketch_dtype)
-                self._q_hist_svals[name] = s_sk[:k_keep].cpu()
+                self._q_hist_svals[name] = s_kept.cpu()
                 continue
 
             q_old_f = q_old.to(device=dev_eng, dtype=torch.float32)
@@ -221,8 +227,10 @@ class CRISPLoRAPacker:
             keep = s_r > (1e-3 * s_r[0].clamp(min=1e-12))
             k_keep = min(max_cols, max(1, int(keep.sum().item())))
             u_new = q_j @ u_r[:, :k_keep]
+            s_kept = s_r[:k_keep]
+            s_kept = s_kept / s_kept.norm().clamp(min=1e-12)
             self._q_hist[name] = u_new.to(device="cpu", dtype=self._sketch_dtype)
-            self._q_hist_svals[name] = s_r[:k_keep].cpu()
+            self._q_hist_svals[name] = s_kept.cpu()
 
     @staticmethod
     def _summarize_profiles(profiles: Dict[str, LayerCircuitProfile]) -> Dict[str, float | int]:
@@ -267,6 +275,15 @@ class CRISPLoRAPacker:
                 new_packed[name] = svd.to_balanced_factors(rank=rank, dtype=b.dtype)
             self.packed_state = new_packed
             self.engine.set_adapter_state(self.packed_state)
+
+            # Record Task 1's input covariance factor into the O(1) equal-task-weight sketch
+            t1_bases = self.engine.extract_input_basis(
+                task,
+                max_examples=self.cfg.probe_examples,
+                max_dims_per_task=self._effective_basis_dims(),
+            )
+            self._append_input_basis(t1_bases)
+
             p_diag = compute_adapter_rank_diagnostics(self.packed_state, scaling=scaling)
             return StepOutcome(
                 task_id=task.task_id,
@@ -285,13 +302,14 @@ class CRISPLoRAPacker:
         self.engine.set_adapter_state(self.packed_state)
         loss_hist = self.engine.compute_probe_task_loss(task, max_examples=self.cfg.probe_examples)
         self.engine.set_adapter_state(self.engine.zero_adapter_state())
+        hist_sketches = {k: (self._q_hist[k], self._q_hist_svals[k]) for k in self._q_hist}
         profiles, loss_base, _ = self.engine.probe_circuits(
             task,
             svds,
             max_examples=self.cfg.probe_examples,
             overlap_threshold=self.cfg.overlap_threshold,
             synergy_cos_threshold=self.cfg.synergy_cos_threshold,
-            conflict_gate_threshold=1.01,
+            hist_input_sketches=hist_sketches,
         )
         rel_causal_gain = (float(loss_base) - float(loss_hist)) / (abs(float(loss_base)) + 1e-6)
         global_mean_cos = sum(float(p.cos_alignment.mean().item()) for p in profiles.values()) / max(len(profiles), 1)
@@ -317,7 +335,7 @@ class CRISPLoRAPacker:
                 )
         probe_sec = time.perf_counter() - t0_probe
 
-        # ---- Restore historical anchor + continuous dual Bayesian masses ----
+        # ---- Restore historical anchor + continuous dual task masses ----
         self.engine.set_adapter_state(self.packed_state)
         anchor_state = {k: (b.clone(), a.clone()) for k, (b, a) in self.packed_state.items()}
         tot_prot = sum(int(p.protected_mask.sum().item()) for p in profiles.values())
@@ -387,7 +405,7 @@ class CRISPLoRAPacker:
         stats.extra_probe_seconds = probe_sec
         trained_state = self.engine.get_adapter_state()
 
-        # ---- Zero-constant Harmonic Bayesian consolidation & canonical QR-SVD re-balancing ----
+        # ---- Parameter-free harmonic-sublinear consolidation & lossless canonical QR-SVD re-balancing ----
         delta_eranks = []
         new_packed = {}
         for name, (tb, ta) in trained_state.items():

@@ -151,10 +151,10 @@ class CpuSingleLoRAEngine(BaseSingleLoRAEngine):
         max_examples: int = 12,
         overlap_threshold: float = 0.5,
         synergy_cos_threshold: float = 0.05,
-        conflict_gate_threshold: float = 0.65,
+        hist_input_sketches: Optional[Dict[str, Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> Tuple[Dict[str, LayerCircuitProfile], float, float]:
         t0 = time.perf_counter()
-        acc = OnlineCircuitAccumulator(svds)
+        acc = OnlineCircuitAccumulator(svds, hist_input_sketches=hist_input_sketches)
         subset = task.train[:max_examples]
         xs, ys = self._batch_tensors(subset)
 
@@ -192,7 +192,6 @@ class CpuSingleLoRAEngine(BaseSingleLoRAEngine):
         profiles = acc.finalize(
             overlap_threshold=overlap_threshold,
             synergy_cos_threshold=synergy_cos_threshold,
-            conflict_gate_threshold=conflict_gate_threshold,
         )
         return profiles, mean_loss, time.perf_counter() - t0
 
@@ -300,7 +299,9 @@ class CpuSingleLoRAEngine(BaseSingleLoRAEngine):
             cum = torch.cumsum(energy, dim=0) / energy.sum().clamp(min=1e-12)
             k_e = int((cum < energy_threshold).sum().item()) + 1
             k = max(1, min(int(max_dims_per_task), k_e, vh.shape[0]))
-            bases[name] = vh[:k, :].transpose(0, 1).contiguous()
+            s_k = s[:k]
+            s_unit = s_k / s_k.norm().clamp(min=1e-12)
+            bases[name] = (vh[:k, :].transpose(0, 1) * s_unit.unsqueeze(0)).contiguous()
         return bases
 
     @torch.no_grad()
