@@ -323,9 +323,10 @@ class CRISPLoRAPacker:
 
         # Candidate layers/modes for reuse:
         # - under global synergy: layers whose mean alignment exceeds layer_cos_gate_threshold;
-        # - under mixed streams where unrelated packed tasks dilute global loss/mean cos:
-        #   run a zero-hyperparameter counterfactual causal probe activating ONLY candidate
-        #   synergistic modes at W_0 to verify true finite-step loss reduction > threshold.
+        # - under mixed streams where first-order alignment signals positive synergy
+        #   (global_mean_cos > layer_cos_gate_threshold) but unrelated packed tasks dilute
+        #   global loss gain: run a zero-hyperparameter counterfactual causal probe activating
+        #   ONLY candidate synergistic modes at W_0 to verify true finite-step loss reduction.
         global_cand_layers = {
             lname
             for lname, prof in profiles.items()
@@ -335,13 +336,17 @@ class CRISPLoRAPacker:
         mode_cand_masks: Dict[str, torch.Tensor] = {
             lname: prof.synergistic_mask.clone()
             for lname, prof in profiles.items()
-            if float(prof.cos_alignment.mean().item()) > 0.0 and bool(prof.synergistic_mask.any().item())
+            if lname in global_cand_layers
         }
 
         active_syn_layers: set[str] = set()
         if global_gate_open:
             active_syn_layers = global_cand_layers
-        elif self._q_tasks_recorded >= 2 and mode_cand_masks:
+        elif (
+            self._q_tasks_recorded >= 2
+            and global_mean_cos > self.cfg.layer_cos_gate_threshold
+            and mode_cand_masks
+        ):
             # Multi-task counterfactual sub-circuit verification (>=2 packed tasks):
             # Evaluate ONLY candidate synergistic modes on a disjoint stratified holdout from task.train
             # (eliminating in-sample cherry-picking bias when unrelated tasks mask global rel_causal_gain).
